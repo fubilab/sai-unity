@@ -96,6 +96,8 @@ struct Endpoints {
     std::shared_ptr<dai::DataOutputQueue> palmOutput;
     std::shared_ptr<dai::DataInputQueue> landmarkInput;
     std::shared_ptr<dai::DataOutputQueue> landmarkOutput;
+    // Optional, diagnostics (SAI_HAND_PALM_PASSTHROUGH): the inputs the palm network received
+    std::shared_ptr<dai::DataOutputQueue> palmPassthrough;
     // Optional: chip temperature in Celsius
     std::function<float()> chipTemperature;
 };

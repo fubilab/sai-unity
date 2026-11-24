@@ -124,6 +124,7 @@ struct HandTracker::Impl {
     Clock::time_point lastCycleStart = Clock::now() - std::chrono::seconds(10);
     Clock::time_point lastTemperaturePoll = Clock::now() - std::chrono::seconds(10);
     bool debug = false;
+    bool palmAsNNData = false;
     Clock::time_point statsStart = Clock::now();
     int statsFrames = 0;
     double statsLatency = 0.0;
@@ -267,6 +268,9 @@ std::shared_ptr<HandFrame> HandTracker::Impl::process(
     if (!usedPreviousLandmarks) {
         const auto palmStart = Clock::now();
         while (endpoints.palmOutput->tryGet<dai::NNData>()) {}
+        if (endpoints.palmPassthrough) {
+            while (endpoints.palmPassthrough->tryGet()) {}
+        }
         // The part of the (letterboxed) square image the palm model looks at: the whole square, or one square crop
         // of the frame per run, see Settings::searchCrops
         float cropX = 0.0f, cropY = 0.0f, cropSize = static_cast<float>(squareSize);
@@ -283,12 +287,20 @@ std::shared_ptr<HandFrame> HandTracker::Impl::process(
             }
         }
         makePalmInput(pixels.data(), width, height, palmInputBuffer, cropX, cropY, cropSize);
-        auto input = std::make_shared<dai::ImgFrame>();
-        input->setType(dai::ImgFrame::Type::BGR888p);
-        input->setSize(kPalmInputSize, kPalmInputSize);
-        input->setSequenceNum(frame->getSequenceNum());
-        input->setData(palmInputBuffer);
-        endpoints.palmInput->send(input);
+        if (palmAsNNData) {
+            // Diagnostics (SAI_HAND_PALM_NNDATA): the same planar BGR bytes as an NNData tensor, like the landmark input
+            auto input = std::make_shared<dai::NNData>();
+            input->setLayer("input", palmInputBuffer);
+            input->setSequenceNum(frame->getSequenceNum());
+            endpoints.palmInput->send(input);
+        } else {
+            auto input = std::make_shared<dai::ImgFrame>();
+            input->setType(dai::ImgFrame::Type::BGR888p);
+            input->setSize(kPalmInputSize, kPalmInputSize);
+            input->setSequenceNum(frame->getSequenceNum());
+            input->setData(palmInputBuffer);
+            endpoints.palmInput->send(input);
+        }
 
         bool timedOut = false;
         const auto inference = endpoints.palmOutput->get<dai::NNData>(std::chrono::milliseconds(1000), timedOut);
@@ -296,6 +308,32 @@ std::shared_ptr<HandFrame> HandTracker::Impl::process(
             ++consecutiveTimeouts;
             if (consecutiveTimeouts == 1 || consecutiveTimeouts % 30 == 0) {
                 std::cerr << "[sai-hand] palm detection timed out (" << consecutiveTimeouts << ")" << std::endl;
+                if (endpoints.palmPassthrough) {
+                    // Diagnostics: did the palm network receive the input (stuck inference) or not (stuck input path)?
+                    int received = 0;
+                    long lastSequence = -1;
+                    while (auto message = endpoints.palmPassthrough->tryGet()) {
+                        ++received;
+                        if (auto image = std::dynamic_pointer_cast<dai::ImgFrame>(message)) {
+                            lastSequence = static_cast<long>(image->getSequenceNum());
+                        } else if (auto tensor = std::dynamic_pointer_cast<dai::NNData>(message)) {
+                            lastSequence = static_cast<long>(tensor->getSequenceNum());
+                        }
+                    }
+                    std::cerr << "[sai-hand] palm passthrough: " << received << " input(s) received, last sequence "
+                        << lastSequence << ", sent sequence " << frame->getSequenceNum() << std::endl;
+                }
+                if (debug) {
+                    // Diagnostics: does the landmark network still answer, i.e. is only the palm path stuck?
+                    while (endpoints.landmarkOutput->tryGet<dai::NNData>()) {}
+                    auto probe = std::make_shared<dai::NNData>();
+                    probe->setLayer("input_1", landmarkInputBuffer);
+                    endpoints.landmarkInput->send(probe);
+                    bool probeTimedOut = false;
+                    const auto answer = endpoints.landmarkOutput->get<dai::NNData>(std::chrono::milliseconds(1000), probeTimedOut);
+                    std::cerr << "[sai-hand] landmark probe after palm timeout: "
+                        << (probeTimedOut || !answer ? "no answer" : "answered") << std::endl;
+                }
             }
             return nullptr;
         }
@@ -333,8 +371,21 @@ std::shared_ptr<HandFrame> HandTracker::Impl::process(
             result->skippedCandidates = static_cast<int>(before - hands.size());
         }
         result->palmDetectionRan = true;
-        // Only one hand is tracked, keep tracking it from its landmarks unless palm detection finds another one
-        if (!settings.solo && handsInPreviousFrame == 1 && hands.size() <= 1) hands = handsFromLandmarks;
+        // Only one hand is tracked: keep tracking it from its landmarks and add the best palm candidate that lies
+        // elsewhere. Counting candidates is not enough: with crop search a crop often sees only the new hand.
+        if (!settings.solo && handsInPreviousFrame == 1 && handsFromLandmarks.size() == 1) {
+            const HandRegion& tracked = handsFromLandmarks[0];
+            std::vector<HandRegion> merged = handsFromLandmarks;
+            for (const HandRegion& candidate : hands) {
+                const float dx = candidate.rectXCenter - tracked.rectXCenter;
+                const float dy = candidate.rectYCenter - tracked.rectYCenter;
+                if (std::sqrt(dx * dx + dy * dy) > 0.5f * std::max(candidate.rectSize, tracked.rectSize)) {
+                    merged.push_back(candidate);
+                    break;
+                }
+            }
+            hands = std::move(merged);
+        }
         palmMs = millisecondsSince(palmStart);
     } else {
         hands = handsFromLandmarks;
@@ -529,6 +580,7 @@ HandTracker::HandTracker(
     if (!settings.logPath.empty()) _impl->log.open(settings.logPath);
     _impl->onColorFrame = std::move(onColorFrame);
     _impl->debug = std::getenv("SAI_HAND_TRACKING_DEBUG") != nullptr;
+    _impl->palmAsNNData = std::getenv("SAI_HAND_PALM_NNDATA") != nullptr;
     _thread = std::thread([this]() {
         try {
             run();

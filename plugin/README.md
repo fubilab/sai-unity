@@ -55,6 +55,15 @@ Notes
    this, palm detection is only run every `searchIntervalMs` (100 ms) while no hand is tracked, and above
    `throttleStartC` (88 C) the work is reduced in three steps. `sai_depthai_session_get_hand_status` reports the
    temperature, the reduction level and whether the networks stalled. Measure the temperature in your enclosure.
+ * The palm network can stop answering for good while the VIO and the landmark network keep running (ARML, OAK-D Pro
+   W, depthai 2.28.0 in SAI 1.39.0, chip 40-50 C, no device error). Stress test (`tools/hand_tracking/arml_nn_death_runs.sh`:
+   idle, rejection memory off, palm threshold 30 %, 120 s runs): with 2 landmark inference threads 7 of 10 runs died,
+   with 1 thread 2 of 8. The networks get 8 shaves next to the VIO nodes (`NeuralNetwork allocated resources: shaves:
+   [0-7]`), palm 1 x 4 + landmark 2 x 4 oversubscribe them, so the landmark network uses 1 thread by default. Ruled out:
+   a hung palm thread (2 palm threads: 2/4 died), XLinkIn pool exhaustion (64 frames: 3/4), a blocked palm output
+   (non-blocking: 4/6), the input message type (NNData: 1/2). At a death the palm network receives no more inputs
+   (passthrough) while the landmark network still answers. The plugin reports it as stalled after 3 timeouts; the
+   Unity wrapper restarts the session.
  * The palm model only sees 128 x 128 pixels. In the whole 16:9 frame (letterboxed into a square) a hand at arm's
    length is only ~30 pixels there, and the model often misses it: on a screenshot from an ARML a hand held ~30 cm from
    the camera was not found at all (best palm score 0.59, on a poster on the wall, rejected by the landmark model).
@@ -82,7 +91,13 @@ Notes
 | `SAI_HAND_REJECT_MEMORY_MS` | how long (ms) a rejected palm candidate is not run through the landmark model again at the same place, default 3000, 0 = off |
 | `SAI_HAND_SEARCH_CROPS=0` | palm search on the whole frame only (the old behavior); by default it cycles through crops |
 | `SAI_HAND_SEARCH_INTERVAL_MS`, `SAI_HAND_THROTTLE_START_C` | minimum time between palm detections while no hand is tracked, chip temperature where the work is reduced |
-| `SAI_HAND_BENCH`, `SAI_HAND_DUMP_NODES`, `SAI_HAND_NO_PREVIEW`, `SAI_HAND_LM_THREADS` ... | pipeline experiments, see `depthai.cpp` |
+| `SAI_HAND_PALM_THREADS`, `SAI_HAND_LM_THREADS`, `SAI_HAND_PALM_NCE`, `SAI_HAND_LM_NCE` | inference threads (default 1 and 1) and NCEs per thread of the networks |
+| `SAI_HAND_PALM_PASSTHROUGH=1` | stream the palm network's passthrough; on a palm timeout log how many inputs it received (do not combine with `SAI_HAND_PALM_NNDATA`: that leaks one input buffer per run) |
+| `SAI_HAND_PALM_NNDATA=1` | send the palm input as an NNData tensor instead of an ImgFrame |
+| `SAI_HAND_XLINKIN_FRAMES`, `SAI_HAND_XLINKIN_MAXSIZE` | pool frames and frame size (bytes) of the two network input nodes (depthai default 8 x 5 MB each; 64 x 256 KB saves ~48 MB device DDR) |
+| `SAI_HAND_NN_OUT_NONBLOCKING=1` | the palm output node drops instead of blocking |
+| with `SAI_HAND_TRACKING_DEBUG` | on a palm timeout, send one landmark request and log whether it answers |
+| `SAI_HAND_BENCH`, `SAI_HAND_DUMP_NODES`, `SAI_HAND_NO_PREVIEW` ... | pipeline experiments, see `depthai.cpp` |
 
 ### Testing without a camera in front of you
 `tools/hand_tracking` has scripts for a record, replay and compare workflow:
@@ -97,8 +112,15 @@ Notes
     Unity player hands test, static hand and ruler distance test), `analyze_player.py`, `analyze_world.py`,
     `thermal_runs.ps1` (chip temperature over time), `run_replay.ps1`. Their paths are set with environment
     variables, see the top of `guided_tests.ps1`.
+ 6. On the ARML (harness built there, see the scripts for the paths): `arml_hand_session_cue.ps1 <name>` (from the
+    Windows PC over SSH) runs `arml_hand_session.sh` with a fixed 90 s pose protocol and speaks the cues,
+    `analyze_hand_session.py` summarizes it per phase; `arml_nn_death_runs.sh` repeats idle stress runs and records
+    when the palm network stops answering.
     `pinch_session.ps1 -OutDir pinch1` is a spoken session of pinches and other poses (13 poses, 2.5 min) and
     `analyze_pinch.py pinch1` compares thumb-index features and thresholds for the pinch gesture.
+    `arml_isolation_runs.sh` (run on the ARML with the Linux `main_depthai`, device still, no hands in view) records
+    VIO only / VIO + hand tracking runs of 4 minutes, and `analyze_isolation_runs.py` summarizes IMU warnings, VIO
+    outputs and drift of each. Env: `SAI_VIO_TRACKER_MASKS`, `SAI_MAPPING=1` (mapping API, off like in Unity).
 
 ## Run C++ examples (for debugging/testing)
 1. Live example with DepthAI devices. Connect DepthAI device and then run

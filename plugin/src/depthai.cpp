@@ -151,6 +151,8 @@ PipelineWrapper* sai_depthai_pipeline_build(
             // Palm detection: host sends the (letterboxed) color frame, receives the raw detections
             auto palmInput = pipeline->create<dai::node::XLinkIn>();
             palmInput->setStreamName("sai_hand_palm_input");
+            if (envInt("SAI_HAND_XLINKIN_FRAMES", 0) > 0) palmInput->setNumFrames(envInt("SAI_HAND_XLINKIN_FRAMES", 0));
+            if (envInt("SAI_HAND_XLINKIN_MAXSIZE", 0) > 0) palmInput->setMaxDataSize(envInt("SAI_HAND_XLINKIN_MAXSIZE", 0));
             auto palmNetwork = pipeline->create<dai::node::NeuralNetwork>();
             palmNetwork->setBlobPath(configuration->handTrackingPalmModelPath);
             palmNetwork->setNumInferenceThreads(envInt("SAI_HAND_PALM_THREADS", 1));
@@ -158,14 +160,30 @@ PipelineWrapper* sai_depthai_pipeline_build(
             palmInput->out.link(palmNetwork->input);
             auto palmOutput = pipeline->create<dai::node::XLinkOut>();
             palmOutput->setStreamName("sai_hand_palm");
+            if (envEnabled("SAI_HAND_NN_OUT_NONBLOCKING")) {
+                palmOutput->input.setBlocking(false);
+                palmOutput->input.setQueueSize(4);
+            }
             palmNetwork->out.link(palmOutput->input);
+            if (envEnabled("SAI_HAND_PALM_PASSTHROUGH")) {
+                auto palmPassthrough = pipeline->create<dai::node::XLinkOut>();
+                palmPassthrough->setStreamName("sai_hand_palm_pass");
+                palmPassthrough->input.setBlocking(false);
+                palmPassthrough->input.setQueueSize(4);
+                palmNetwork->passthrough.link(palmPassthrough->input);
+            }
 
             // Hand landmarks: host sends the cropped and rotated hand image(s)
             auto landmarkInput = pipeline->create<dai::node::XLinkIn>();
             landmarkInput->setStreamName("sai_hand_landmark_input");
+            if (envInt("SAI_HAND_XLINKIN_FRAMES", 0) > 0) landmarkInput->setNumFrames(envInt("SAI_HAND_XLINKIN_FRAMES", 0));
+            if (envInt("SAI_HAND_XLINKIN_MAXSIZE", 0) > 0) landmarkInput->setMaxDataSize(envInt("SAI_HAND_XLINKIN_MAXSIZE", 0));
             auto landmarkNetwork = pipeline->create<dai::node::NeuralNetwork>();
             landmarkNetwork->setBlobPath(configuration->handTrackingLandmarkModelPath);
-            landmarkNetwork->setNumInferenceThreads(envInt("SAI_HAND_LM_THREADS", 2));
+            // One thread: palm (1 x 4 shaves) + landmark (1 x 4 shaves) fit the 8 shaves the device gives the networks
+            // next to the VIO nodes. With 2 landmark threads the palm network stopped answering much more often
+            // (stress test on the ARML: 7/10 runs vs 2/8, see README).
+            landmarkNetwork->setNumInferenceThreads(envInt("SAI_HAND_LM_THREADS", 1));
             if (envInt("SAI_HAND_LM_NCE", 0) > 0) landmarkNetwork->setNumNCEPerInferenceThread(envInt("SAI_HAND_LM_NCE", 0));
             landmarkInput->out.link(landmarkNetwork->input);
             auto landmarkOutput = pipeline->create<dai::node::XLinkOut>();
@@ -236,6 +254,9 @@ PipelineWrapper* sai_depthai_pipeline_build(
             handTracking.endpoints.palmOutput = device->getOutputQueue("sai_hand_palm", 4, false);
             handTracking.endpoints.landmarkInput = device->getInputQueue("sai_hand_landmark_input", 4, false);
             handTracking.endpoints.landmarkOutput = device->getOutputQueue("sai_hand_landmark", 4, false);
+            if (envEnabled("SAI_HAND_PALM_PASSTHROUGH")) {
+                handTracking.endpoints.palmPassthrough = device->getOutputQueue("sai_hand_palm_pass", 4, false);
+            }
             if (depthEnabled) handTracking.endpoints.depth = device->getOutputQueue("sai_hand_depth", 2, false);
             handTracking.intrinsics = readColorIntrinsics(*device, previewWidth, previewHeight);
             {
