@@ -22,7 +22,9 @@ def load(path):
     if path.exists():
         for line in open(path, errors="ignore"):
             try:
-                rows.append(json.loads(line))
+                row = json.loads(line)
+                if "event" not in row:  # timeouts and session starts, not results
+                    rows.append(row)
             except ValueError:
                 pass
     return rows

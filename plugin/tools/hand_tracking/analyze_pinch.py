@@ -24,7 +24,7 @@ FEATURES = ["r3", "r2", "rxy", "rz25"]
 def load(dirpath):
     d = Path(dirpath)
     meta = json.loads((d / "phases.json").read_text(encoding="utf-8-sig"))
-    rows = [json.loads(l) for l in open(d / "hands.jsonl") if l.strip()]
+    rows = [r for r in (json.loads(l) for l in open(d / "hands.jsonl") if l.strip()) if "event" not in r]
     d0 = rows[0]["dev"]
     offset = meta["offset_first_frame_to_t0"]
     out = []

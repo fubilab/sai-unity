@@ -44,7 +44,7 @@ print(f"vio outputs: {len(vio)}  rate {len(vio) / (vh[-1] - vh[0]):.1f} Hz  "
 intr = next((v["rgb_intrinsics"] for v in vio if "rgb_intrinsics" in v), None)
 print("rgb intrinsics:", intr)
 
-hands = [json.loads(l) for l in open(rec / "hands_live.jsonl") if l.strip()]
+hands = [r for r in (json.loads(l) for l in open(rec / "hands_live.jsonl") if l.strip()) if "event" not in r]
 print(f"hand outputs: {len(hands)}  rate {len(hands) / (hands[-1]['host'] - hands[0]['host']):.1f} Hz")
 
 # Latency of the live (old) native tracker: output host time - arrival host time of its source frame.

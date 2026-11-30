@@ -75,8 +75,10 @@ struct Settings {
     std::string logPath;
 
     // Power and heat. The networks run on a device that is also busy with the VIO, which gets hot.
-    // While no hand is tracked, palm detection is run at most every searchIntervalMs.
-    int searchIntervalMs = 100;
+    // While no hand is tracked, palm detection is run at most every searchIntervalMs. Most palm runs happen while
+    // searching, and each one risks the firmware stall (see README), so not faster than needed: with the 4 search
+    // crops a hand is found within 0.8 s.
+    int searchIntervalMs = 200;
     // While searching, palm detection looks at one square crop of the frame per run, cycling through the center, the
     // left, the right and the whole frame (letterboxed). A hand is far easier to find when it fills more of the 128 x
     // 128 pixel input of the palm model: in the whole 16:9 frame a hand at arm's length is only ~30 pixels there.
@@ -87,6 +89,11 @@ struct Settings {
     int rejectionMemoryMs = 3000;
     // Above this chip temperature (Celsius) the work is reduced in steps, see HandTrackerStatus
     float throttleStartC = 88.0f;
+    // A network answer later than this counts as a timeout, and this many timeouts in a row as a stall. The device
+    // firmware sometimes stops running the palm network for good (see README); the sooner it is reported, the sooner
+    // the session can be restarted. Normal answers on the ARML: palm <= 117 ms, landmarks <= 142 ms (82 000 runs).
+    int networkTimeoutMs = 500;
+    int stallTimeouts = 2;
 };
 
 struct Endpoints {
@@ -98,8 +105,12 @@ struct Endpoints {
     std::shared_ptr<dai::DataOutputQueue> landmarkOutput;
     // Optional, diagnostics (SAI_HAND_PALM_PASSTHROUGH): the inputs the palm network received
     std::shared_ptr<dai::DataOutputQueue> palmPassthrough;
+    // Optional, diagnostics (SAI_HAND_PALM_ECHO): copies of the palm inputs as they leave the XLinkIn node on the device
+    std::shared_ptr<dai::DataOutputQueue> palmEcho;
     // Optional: chip temperature in Celsius
     std::function<float()> chipTemperature;
+    // Optional, diagnostics: one line with the device CPU and memory use, logged when a network stops answering
+    std::function<std::string()> deviceStats;
 };
 
 struct HandTrackerStatus {

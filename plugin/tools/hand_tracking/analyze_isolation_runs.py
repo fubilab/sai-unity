@@ -45,7 +45,9 @@ for run in ["A_vio_only", "B_hand", "C_hand_mask", "D_vio_mask", "E_hand_fps10"]
         rows = []
         for line in open(hj):
             try:
-                rows.append(json.loads(line))
+                row = json.loads(line)
+                if "event" not in row:  # timeouts and session starts, not results
+                    rows.append(row)
             except Exception:
                 pass
         if rows:

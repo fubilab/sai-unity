@@ -3,6 +3,8 @@
 # Device still, no hands in view. Usage: arml_nn_death_runs.sh <label> <runs> [seconds per run]
 # Settings via env (e.g. SAI_HAND_LM_THREADS=1). Stress defaults: rejection memory off, palm threshold 30 %,
 # so that the landmark network runs on false candidates right after almost every palm run.
+# AFTER_DEATH_S (3): seconds to keep running after the first timeout, e.g. 20 to log the first ten timeouts
+# with SAI_HAND_PALM_ECHO=1.
 # Output: $HT/results/<label>_<i>/ and one line per run in $HT/results/<label>.summary
 HT=${HT:-$HOME/handtune}
 label=${1:?label}; runs=${2:-4}; secs=${3:-120}
@@ -15,12 +17,12 @@ for i in $(seq 1 "$runs"); do
   while kill -0 $! 2>/dev/null; do
     sleep 1
     if grep -q "timed out" "$HT/results/$name/stderr.txt" 2>/dev/null; then
-      died=$(( $(date +%s) - start )); sleep 3; pkill -INT -x main_depthai; wait; break
+      died=$(( $(date +%s) - start )); sleep "${AFTER_DEATH_S:-3}"; pkill -INT -x main_depthai; wait; break
     fi
   done
   wait
   lm=$(grep -c '"lm_ms":[1-9]' "$HT/results/$name/hands.jsonl" 2>/dev/null)
-  echo "$name died_at_s=${died:-none} results=$(wc -l < "$HT/results/$name/hands.jsonl") landmark_runs=$lm" >> "$HT/results/$label.summary"
+  echo "$name died_at_s=${died:-none} results=$(grep -c '"seq"' "$HT/results/$name/hands.jsonl") landmark_runs=$lm" >> "$HT/results/$label.summary"
   sleep 10
 done
 echo done >> "$HT/results/$label.summary"

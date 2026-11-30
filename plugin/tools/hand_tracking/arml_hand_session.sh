@@ -12,10 +12,20 @@ SAI=${SAI:-/media/fubilab/nvmedrive/spectacular/spectacularAI_depthaiPlugin_cpp_
 name=${1:?name}; secs=${2:-90}
 out=$HT/results/$name; rm -rf "$out"; mkdir -p "$out"
 export LD_LIBRARY_PATH=$SAI
-export SAI_RECORD_DIR="$out" SAI_RECORD_NO_COLOR=${SAI_RECORD_NO_COLOR:-1} SAI_RUN_SECONDS=$secs SAI_HAND_LOG="$out/hands.jsonl"
+export SAI_RECORD_DIR="$out" SAI_RUN_SECONDS=$secs SAI_HAND_LOG="$out/hands.jsonl"
+# RECORD_COLOR=1 also records color.raw (the frames the hand networks see, ~10 MB/s) for SAI_HAND_REPLAY
+[ "${RECORD_COLOR:-0}" = 1 ] || export SAI_RECORD_NO_COLOR=${SAI_RECORD_NO_COLOR:-1}
 export SAI_HAND_NO_DEPTH=${SAI_HAND_NO_DEPTH:-1} SAI_LOW_LATENCY=${SAI_LOW_LATENCY:-1} SAI_HAND_TRACKING_DEBUG=1
 env | grep -E '^(SAI_|DEPTHAI_|LANDMARK=)' | sort > "$out/env.txt"
 echo "LANDMARK=$LANDMARK" >> "$out/env.txt"
 echo "$(date +%T) start $name ($secs s)"
-timeout $((secs + 40)) "$BIN" "$MODELS/palm_detection_sh4.blob" "$MODELS/$LANDMARK" > "$out/stdout.txt" 2> "$out/stderr.txt"
-echo "$(date +%T) done $name (exit $?)"
+# host side monitor (host.csv, kernel.txt), MONITOR=0 turns it off
+if [ "${MONITOR:-1}" = 1 ]; then "$HT/tools/arml_monitor.sh" "$out" 2 & mon=$!; fi
+if [ "${NO_HAND_MODELS:-0}" = 1 ]; then  # VIO (+ color camera) only, no hand networks
+  timeout $((secs + 40)) "$BIN" > "$out/stdout.txt" 2> "$out/stderr.txt"
+else
+  timeout $((secs + 40)) "$BIN" "$MODELS/palm_detection_sh4.blob" "$MODELS/$LANDMARK" > "$out/stdout.txt" 2> "$out/stderr.txt"
+fi
+rc=$?
+[ -n "$mon" ] && kill "$mon" 2>/dev/null
+echo "$(date +%T) done $name (exit $rc)"

@@ -10,7 +10,9 @@
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
@@ -121,6 +123,10 @@ PipelineWrapper* sai_depthai_pipeline_build(
             // The color camera is a main heat source of the device. Hand tracking does not need 30 fps.
             const int colorFps = envInt("SAI_HAND_COLOR_FPS", configuration->handTrackingColorFps);
             if (handTrackingRequested && colorFps > 0) handle->color->setFps(static_cast<float>(colorFps));
+            // Experiment: bias the auto exposure (-9..9), e.g. darker when the projector lights the hands
+            if (const char* compensation = std::getenv("SAI_HAND_AE_COMPENSATION")) {
+                handle->color->initialControl.setAutoExposureCompensation(std::atoi(compensation));
+            }
             previewWidth = handle->color->getPreviewWidth();
             previewHeight = handle->color->getPreviewHeight();
             if (envEnabled("SAI_HAND_TRACKING_DEBUG")) {
@@ -157,7 +163,20 @@ PipelineWrapper* sai_depthai_pipeline_build(
             palmNetwork->setBlobPath(configuration->handTrackingPalmModelPath);
             palmNetwork->setNumInferenceThreads(envInt("SAI_HAND_PALM_THREADS", 1));
             if (envInt("SAI_HAND_PALM_NCE", 0) > 0) palmNetwork->setNumNCEPerInferenceThread(envInt("SAI_HAND_PALM_NCE", 0));
+            // Experiment: the output message pool of the network (depthai default 8). A network blocks when all its
+            // output messages are still held downstream.
+            if (envInt("SAI_HAND_PALM_POOL_FRAMES", 0) > 0) palmNetwork->setNumPoolFrames(envInt("SAI_HAND_PALM_POOL_FRAMES", 0));
             palmInput->out.link(palmNetwork->input);
+            if (envEnabled("SAI_HAND_PALM_ECHO")) {
+                // Diagnostics: a copy of every palm input as it leaves the XLinkIn node. At a stall it tells whether
+                // the inputs still arrive on the device (then the network or its input queue is stuck) or not.
+                // Non-blocking, so that it never holds the XLinkIn node up.
+                auto palmEcho = pipeline->create<dai::node::XLinkOut>();
+                palmEcho->setStreamName("sai_hand_palm_echo");
+                palmEcho->input.setBlocking(false);
+                palmEcho->input.setQueueSize(4);
+                palmInput->out.link(palmEcho->input);
+            }
             auto palmOutput = pipeline->create<dai::node::XLinkOut>();
             palmOutput->setStreamName("sai_hand_palm");
             if (envEnabled("SAI_HAND_NN_OUT_NONBLOCKING")) {
@@ -213,6 +232,15 @@ PipelineWrapper* sai_depthai_pipeline_build(
             }
         }
 
+        // Diagnostics: stream the left mono camera (the VIO input) to log its exposure, ISO and brightness
+        if (envEnabled("SAI_DEBUG_MONO") && handle->monoLeft) {
+            auto monoDebug = pipeline->create<dai::node::XLinkOut>();
+            monoDebug->setStreamName("sai_debug_mono");
+            monoDebug->input.setBlocking(false);
+            monoDebug->input.setQueueSize(1);
+            handle->monoLeft->out.link(monoDebug->input);
+        }
+
         if (envEnabled("SAI_HAND_BENCH")) {
             auto benchIn = pipeline->create<dai::node::XLinkIn>();
             benchIn->setStreamName("sai_bench_in");
@@ -238,6 +266,32 @@ PipelineWrapper* sai_depthai_pipeline_build(
         }
 
         std::shared_ptr<dai::Device> device = std::make_shared<dai::Device>(*pipeline);
+        // Diagnostics: more of the device firmware log (trace, debug, info; default warn)
+        if (const char* level = std::getenv("SAI_DEVICE_LOG_LEVEL")) {
+            const std::string name(level);
+            const dai::LogLevel logLevel = name == "trace" ? dai::LogLevel::TRACE
+                : name == "debug" ? dai::LogLevel::DEBUG
+                : name == "info" ? dai::LogLevel::INFO : dai::LogLevel::WARN;
+            device->setLogLevel(logLevel);
+            device->setLogOutputLevel(logLevel);
+        }
+        if (envEnabled("SAI_DEBUG_MONO") && handle->monoLeft) {
+            auto monoQueue = device->getOutputQueue("sai_debug_mono", 1, false);
+            auto lastPrint = std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
+            monoQueue->addCallback([lastPrint](std::shared_ptr<dai::ADatatype> message) {
+                auto frame = std::dynamic_pointer_cast<dai::ImgFrame>(message);
+                const auto now = std::chrono::steady_clock::now();
+                if (!frame || now - *lastPrint < std::chrono::seconds(2)) return;
+                *lastPrint = now;
+                const std::vector<std::uint8_t>& data = frame->getData();
+                double sum = 0.0;
+                std::size_t count = 0;
+                for (std::size_t i = 0; i < data.size(); i += 16, ++count) sum += data[i];
+                std::clog << "[sai-debug] mono left: " << frame->getWidth() << "x" << frame->getHeight()
+                    << " exposure " << frame->getExposureTime().count() << " us iso " << frame->getSensitivity()
+                    << " mean " << (count ? sum / count : 0.0) << std::endl;
+            });
+        }
         std::shared_ptr<dai::DataOutputQueue> colorOutput =
             (wantColor && !envEnabled("SAI_HAND_NO_PREVIEW")) ? device->getOutputQueue("sai_color", 1, false) : nullptr;
 
@@ -257,6 +311,27 @@ PipelineWrapper* sai_depthai_pipeline_build(
             if (envEnabled("SAI_HAND_PALM_PASSTHROUGH")) {
                 handTracking.endpoints.palmPassthrough = device->getOutputQueue("sai_hand_palm_pass", 4, false);
             }
+            if (envEnabled("SAI_HAND_PALM_ECHO")) {
+                handTracking.endpoints.palmEcho = device->getOutputQueue("sai_hand_palm_echo", 8, false);
+            }
+            {
+                std::shared_ptr<dai::Device> deviceForStats = device;
+                handTracking.endpoints.deviceStats = [deviceForStats]() {
+                    const auto css = deviceForStats->getLeonCssCpuUsage();
+                    const auto mss = deviceForStats->getLeonMssCpuUsage();
+                    const auto ddr = deviceForStats->getDdrMemoryUsage();
+                    const auto cmx = deviceForStats->getCmxMemoryUsage();
+                    const auto css_heap = deviceForStats->getLeonCssHeapUsage();
+                    const auto mss_heap = deviceForStats->getLeonMssHeapUsage();
+                    std::ostringstream line;
+                    line << std::fixed << std::setprecision(1) << "leonCSS " << css.average * 100.0f << "% leonMSS "
+                        << mss.average * 100.0f << "% ddr " << ddr.used / 1024 << "/" << ddr.total / 1024 << " kB cmx "
+                        << cmx.used / 1024 << "/" << cmx.total / 1024 << " kB heap css " << css_heap.used / 1024 << "/"
+                        << css_heap.total / 1024 << " kB mss " << mss_heap.used / 1024 << "/" << mss_heap.total / 1024
+                        << " kB temp " << deviceForStats->getChipTemperature().average << " C";
+                    return line.str();
+                };
+            }
             if (depthEnabled) handTracking.endpoints.depth = device->getOutputQueue("sai_hand_depth", 2, false);
             handTracking.intrinsics = readColorIntrinsics(*device, previewWidth, previewHeight);
             {
@@ -268,6 +343,8 @@ PipelineWrapper* sai_depthai_pipeline_build(
             handTracking.settings.searchIntervalMs =
                 envInt("SAI_HAND_SEARCH_INTERVAL_MS", handTracking.settings.searchIntervalMs);
             handTracking.settings.searchCrops = envInt("SAI_HAND_SEARCH_CROPS", 1) != 0;
+            handTracking.settings.networkTimeoutMs = std::max(100, envInt("SAI_HAND_NN_TIMEOUT_MS", handTracking.settings.networkTimeoutMs));
+            handTracking.settings.stallTimeouts = std::max(1, envInt("SAI_HAND_STALL_TIMEOUTS", handTracking.settings.stallTimeouts));
             handTracking.settings.rejectionMemoryMs = envInt("SAI_HAND_REJECT_MEMORY_MS", handTracking.settings.rejectionMemoryMs);
             if (const char* threshold = std::getenv("SAI_HAND_PALM_THRESHOLD")) {
                 // percent, for experiments: a lower threshold gives more candidates

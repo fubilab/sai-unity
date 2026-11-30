@@ -78,6 +78,11 @@ double deviceSeconds(const std::shared_ptr<dai::ImgFrame>& frame) {
     return std::chrono::duration<double>(frame->getTimestampDevice().time_since_epoch()).count();
 }
 
+// Wall clock in seconds since the epoch, to line the logs up with other logs (Unity, journal)
+double wallSeconds() {
+    return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
 }
 
 struct HandTracker::Impl {
@@ -116,6 +121,31 @@ struct HandTracker::Impl {
     std::function<void(std::shared_ptr<dai::ImgFrame>)> onColorFrame;
     int consecutiveTimeouts = 0;
     int searchCropCounter = 0;
+    // Diagnostics of the palm input path (SAI_HAND_PALM_ECHO): inputs sent by the host and copies seen leaving the
+    // XLinkIn node on the device
+    long palmSent = 0;
+    long palmEchoed = 0;
+    double deviceStatsIntervalS = 0.0;  // SAI_HAND_DEVICE_STATS: log the device CPU and memory use every N seconds
+    Clock::time_point lastDeviceStats = Clock::now();
+    void drainPalmEcho() {
+        if (!endpoints.palmEcho) return;
+        while (endpoints.palmEcho->tryGet()) ++palmEchoed;
+    }
+    std::string deviceStatsLine() {
+        if (!endpoints.deviceStats) return std::string();
+        try {
+            return endpoints.deviceStats();
+        } catch (const std::exception& e) {
+            return std::string("device stats failed: ") + e.what();
+        }
+    }
+    // A JSON line in the log for an event between results (timeouts), with the wall clock
+    void logEvent(const std::string& name, int count, const std::string& details) {
+        if (!log.is_open()) return;
+        log << "{\"event\":\"" << name << "\",\"n\":" << count << ",\"wall\":" << std::fixed << std::setprecision(3)
+            << wallSeconds() << std::defaultfloat << ",\"palm_sent\":" << palmSent << ",\"palm_echoed\":"
+            << (endpoints.palmEcho ? palmEchoed : -1) << ",\"details\":\"" << details << "\"}" << std::endl;
+    }
     struct RejectedCandidate {
         float x, y, size, score;
         Clock::time_point time;
@@ -131,6 +161,12 @@ struct HandTracker::Impl {
     double statsPalm = 0.0;
     double statsLandmark = 0.0;
     double statsPrep = 0.0;
+    long statsFirstSequence = -1;
+    long statsLastSequence = -1;
+    double statsFirstTimestamp = 0.0;
+    double statsLastTimestamp = 0.0;
+    long lastExposureUs = 0;
+    int lastIso = 0;
     double prepMs = 0.0;
     int statsHands = 0;
 
@@ -257,6 +293,15 @@ std::shared_ptr<HandFrame> HandTracker::Impl::process(
     auto result = std::make_shared<HandFrame>();
     result->sequence = frame->getSequenceNum();
     result->deviceTimestamp = deviceSeconds(frame);
+    // diagnostics: color camera exposure and frame rate (debug stats line)
+    lastExposureUs = static_cast<long>(frame->getExposureTime().count());
+    lastIso = frame->getSensitivity();
+    if (statsFirstSequence < 0) {
+        statsFirstSequence = static_cast<long>(frame->getSequenceNum());
+        statsFirstTimestamp = result->deviceTimestamp;
+    }
+    statsLastSequence = static_cast<long>(frame->getSequenceNum());
+    statsLastTimestamp = result->deviceTimestamp;
     result->width = width;
     result->height = height;
 
@@ -287,6 +332,8 @@ std::shared_ptr<HandFrame> HandTracker::Impl::process(
             }
         }
         makePalmInput(pixels.data(), width, height, palmInputBuffer, cropX, cropY, cropSize);
+        drainPalmEcho();
+        ++palmSent;
         if (palmAsNNData) {
             // Diagnostics (SAI_HAND_PALM_NNDATA): the same planar BGR bytes as an NNData tensor, like the landmark input
             auto input = std::make_shared<dai::NNData>();
@@ -303,11 +350,22 @@ std::shared_ptr<HandFrame> HandTracker::Impl::process(
         }
 
         bool timedOut = false;
-        const auto inference = endpoints.palmOutput->get<dai::NNData>(std::chrono::milliseconds(1000), timedOut);
+        const auto inference = endpoints.palmOutput->get<dai::NNData>(std::chrono::milliseconds(settings.networkTimeoutMs), timedOut);
         if (timedOut || !inference) {
             ++consecutiveTimeouts;
-            if (consecutiveTimeouts == 1 || consecutiveTimeouts % 30 == 0) {
-                std::cerr << "[sai-hand] palm detection timed out (" << consecutiveTimeouts << ")" << std::endl;
+            if (consecutiveTimeouts <= 10 || consecutiveTimeouts % 30 == 0) {
+                // The first ten one by one: whether the inputs still leave the XLinkIn node for a few more sends
+                // (the network's input queue filling up) or not at all tells where the input path stops
+                drainPalmEcho();
+                const std::string stats = (consecutiveTimeouts == 1 || consecutiveTimeouts == 10)
+                    ? deviceStatsLine() : std::string();
+                std::cerr << "[sai-hand] palm detection timed out (" << consecutiveTimeouts << ") wall "
+                    << std::fixed << std::setprecision(3) << wallSeconds() << std::defaultfloat
+                    << " sent " << palmSent;
+                if (endpoints.palmEcho) std::cerr << " echoed " << palmEchoed;
+                if (!stats.empty()) std::cerr << " | " << stats;
+                std::cerr << std::endl;
+                logEvent("palm_timeout", consecutiveTimeouts, stats);
                 if (endpoints.palmPassthrough) {
                     // Diagnostics: did the palm network receive the input (stuck inference) or not (stuck input path)?
                     int received = 0;
@@ -405,11 +463,16 @@ std::shared_ptr<HandFrame> HandTracker::Impl::process(
         }
         for (HandRegion& hand : hands) {
             bool timedOut = false;
-            const auto inference = endpoints.landmarkOutput->get<dai::NNData>(std::chrono::milliseconds(1000), timedOut);
+            const auto inference = endpoints.landmarkOutput->get<dai::NNData>(std::chrono::milliseconds(settings.networkTimeoutMs), timedOut);
             if (timedOut || !inference) {
                 ++consecutiveTimeouts;
                 if (consecutiveTimeouts == 1 || consecutiveTimeouts % 30 == 0) {
-                    std::cerr << "[sai-hand] landmark inference timed out (" << consecutiveTimeouts << ")" << std::endl;
+                    const std::string stats = consecutiveTimeouts == 1 ? deviceStatsLine() : std::string();
+                    std::cerr << "[sai-hand] landmark inference timed out (" << consecutiveTimeouts << ") wall "
+                        << std::fixed << std::setprecision(3) << wallSeconds() << std::defaultfloat;
+                    if (!stats.empty()) std::cerr << " | " << stats;
+                    std::cerr << std::endl;
+                    logEvent("landmark_timeout", consecutiveTimeouts, stats);
                 }
                 usePreviousLandmarks = false;
                 handsFromLandmarks.clear();
@@ -541,7 +604,11 @@ void HandTracker::Impl::writeLog(const HandFrame& result, double palmMs, double 
                 << " palm " << statsPalm / statsFrames << " ms"
                 << " landmarks " << statsLandmark / statsFrames << " ms (crop " << statsPrep / statsFrames << ")"
                 << " hands/frame " << static_cast<double>(statsHands) / statsFrames
-                << " handScale " << handScale << std::endl;
+                << " handScale " << handScale;
+            const double span = statsLastTimestamp - statsFirstTimestamp;
+            std::clog << " | color: camera " << (span > 0.0 ? (statsLastSequence - statsFirstSequence) / span : 0.0)
+                << " fps exposure " << lastExposureUs << " us iso " << lastIso << std::endl;
+            statsFirstSequence = -1;
             statsStart = Clock::now();
             statsFrames = statsHands = 0;
             statsLatency = statsPalm = statsLandmark = statsPrep = 0.0;
@@ -549,7 +616,8 @@ void HandTracker::Impl::writeLog(const HandFrame& result, double palmMs, double 
     }
     if (!log.is_open()) return;
     log << std::setprecision(6);
-    log << "{\"seq\":" << result.sequence << ",\"dev\":" << std::fixed << result.deviceTimestamp << std::defaultfloat
+    log << "{\"seq\":" << result.sequence << ",\"dev\":" << std::fixed << result.deviceTimestamp
+        << ",\"wall\":" << std::setprecision(3) << wallSeconds() << std::setprecision(6) << std::defaultfloat
         << ",\"latency_ms\":" << result.latencyMs << ",\"proc_ms\":" << result.processingMs
         << ",\"palm\":" << (result.palmDetectionRan ? 1 : 0) << ",\"skipped\":" << result.skippedCandidates << ",\"palm_crop\":" << result.palmCrop << ",\"palm_best\":" << result.palmBestScore << ",\"lm_best\":" << result.landmarkBestScore
         << ",\"roi\":[" << result.firstRoi[0] << ',' << result.firstRoi[1] << ',' << result.firstRoi[2] << ','
@@ -577,9 +645,14 @@ HandTracker::HandTracker(
         std::function<void(std::shared_ptr<dai::ImgFrame>)> onColorFrame) :
         _intrinsics(intrinsics),
         _impl(new Impl(settings, endpoints, intrinsics)) {
-    if (!settings.logPath.empty()) _impl->log.open(settings.logPath);
+    if (!settings.logPath.empty()) {
+        // Appends: the Unity wrapper restarts the session after a stall, which must not erase the log of the stall
+        _impl->log.open(settings.logPath, std::ios::app);
+        _impl->logEvent("session_start", 0, "");
+    }
     _impl->onColorFrame = std::move(onColorFrame);
     _impl->debug = std::getenv("SAI_HAND_TRACKING_DEBUG") != nullptr;
+    if (const char* interval = std::getenv("SAI_HAND_DEVICE_STATS")) _impl->deviceStatsIntervalS = std::atof(interval);
     _impl->palmAsNNData = std::getenv("SAI_HAND_PALM_NNDATA") != nullptr;
     _thread = std::thread([this]() {
         try {
@@ -620,6 +693,14 @@ void HandTracker::run() {
     double firstRecordedTime = -1.0;
 
     while (!_stop) {
+        // Diagnostics: the device CPU and memory use over time, to see whether something builds up before a stall
+        if (impl.deviceStatsIntervalS > 0.0 && millisecondsSince(impl.lastDeviceStats) > impl.deviceStatsIntervalS * 1000.0) {
+            impl.lastDeviceStats = Clock::now();
+            const std::string stats = impl.deviceStatsLine();
+            std::clog << "[sai-hand] wall " << std::fixed << std::setprecision(3) << wallSeconds() << std::defaultfloat
+                << " sent " << impl.palmSent << " | " << stats << std::endl;
+            impl.logEvent("device_stats", 0, stats);
+        }
         // Heat: poll the chip temperature and reduce the work when it is high
         if (impl.endpoints.chipTemperature && millisecondsSince(impl.lastTemperaturePoll) > 1000.0) {
             impl.lastTemperaturePoll = Clock::now();
@@ -640,7 +721,7 @@ void HandTracker::run() {
         int level;
         {
             std::lock_guard<std::mutex> lock(_mutex);
-            _status.stalled = impl.consecutiveTimeouts >= 3;
+            _status.stalled = impl.consecutiveTimeouts >= impl.settings.stallTimeouts;
             level = _status.throttleLevel;
         }
 
@@ -649,7 +730,7 @@ void HandTracker::run() {
         static const double kSearchCycleMs[4] = {0.0, 200.0, 300.0, 500.0};
         double minCycleMs = impl.usePreviousLandmarks ? kTrackingCycleMs[level]
             : std::max(static_cast<double>(impl.settings.searchIntervalMs), kSearchCycleMs[level]);
-        if (impl.consecutiveTimeouts >= 3) minCycleMs = std::max(minCycleMs, 500.0); // do not hammer a stalled device
+        if (impl.consecutiveTimeouts >= impl.settings.stallTimeouts) minCycleMs = std::max(minCycleMs, 500.0); // do not hammer a stalled device
         if (!replay && minCycleMs > 0.0) {
             const double since = millisecondsSince(impl.lastCycleStart);
             if (since < minCycleMs) {
@@ -702,4 +783,3 @@ void HandTracker::run() {
 }
 
 }
-
