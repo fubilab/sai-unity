@@ -382,6 +382,7 @@ PipelineWrapper* sai_depthai_pipeline_build(
             handTracking.settings.networkTimeoutMs = std::max(100, envInt("SAI_HAND_NN_TIMEOUT_MS", handTracking.settings.networkTimeoutMs));
             handTracking.settings.stallTimeouts = std::max(1, envInt("SAI_HAND_STALL_TIMEOUTS", handTracking.settings.stallTimeouts));
             handTracking.settings.rejectionMemoryMs = envInt("SAI_HAND_REJECT_MEMORY_MS", handTracking.settings.rejectionMemoryMs);
+            handTracking.settings.recoveryMs = envInt("SAI_HAND_RECOVERY_MS", handTracking.settings.recoveryMs);
             if (const char* threshold = std::getenv("SAI_HAND_PALM_THRESHOLD")) {
                 // percent, for experiments: a lower threshold gives more candidates
                 handTracking.settings.palmScoreThreshold = std::max(0.05f, std::min(0.95f, static_cast<float>(std::atoi(threshold)) / 100.0f));

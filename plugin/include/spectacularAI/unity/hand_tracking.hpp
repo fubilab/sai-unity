@@ -81,7 +81,15 @@ HandRegion roiFromLandmarks(const HandRegion& hand);
  * the camera cool); a palm detection run to look for a second hand while one is tracked (handTracked) keeps the
  * tracking pace, otherwise the tracked hand skips frames. throttleLevel 0..3 slows down both when the camera is hot.
  */
-double minCycleMs(bool usePreviousLandmarks, bool handTracked, int throttleLevel, int searchIntervalMs);
+double minCycleMs(bool usePreviousLandmarks, bool handTracked, int throttleLevel, int searchIntervalMs,
+    bool recentlyLost = false);
+
+/**
+ * Palm search crop right after a tracked hand was lost: a square around the last hand region (center and size in
+ * square-image pixels), 1.6 x its size, at least the palm model's input size and at most the short side of the image,
+ * kept inside the image. Returns x, y, size in square-image pixels (as the crop of makePalmInput).
+ */
+std::array<float, 3> recoveryCrop(float centerX, float centerY, float roiSize, int width, int height);
 
 /**
  * Whether the running average of the handedness must start again: when the number of hands changed or the first hand

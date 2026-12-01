@@ -96,6 +96,23 @@ int main() {
     CHECK(minCycleMs(false, true, 2, 200) == 66.0);    // ... and the tracking limit when hot
     CHECK(minCycleMs(true, true, 3, 200) == 150.0);
 
+    // --- Recovery after losing a tracked hand: search at the tracking pace, not the idle search pace ---
+    CHECK(minCycleMs(false, false, 0, 200, true) == 0.0);
+    CHECK(minCycleMs(false, false, 2, 200, true) == 66.0);  // still the tracking limit when hot
+    CHECK(minCycleMs(false, false, 0, 200, false) == 200.0);
+
+    // --- Recovery crop: a square around the last hand region (square-image pixels of a 640 x 360 frame, pad 140) ---
+    {
+        const auto crop = recoveryCrop(500.0f, 300.0f, 120.0f, 640, 360);  // 1.6 x the region, inside the image
+        CHECK(std::fabs(crop[0] - 404.0f) < 1e-3f && std::fabs(crop[1] - 204.0f) < 1e-3f && std::fabs(crop[2] - 192.0f) < 1e-3f);
+        const auto edge = recoveryCrop(620.0f, 160.0f, 200.0f, 640, 360);   // pushed back inside the image
+        CHECK(std::fabs(edge[0] - 320.0f) < 1e-3f && std::fabs(edge[1] - 140.0f) < 1e-3f && std::fabs(edge[2] - 320.0f) < 1e-3f);
+        const auto big = recoveryCrop(320.0f, 320.0f, 400.0f, 640, 360);    // never larger than the short side
+        CHECK(std::fabs(big[2] - 360.0f) < 1e-3f);
+        const auto small = recoveryCrop(320.0f, 320.0f, 40.0f, 640, 360);   // at least the palm model's input size
+        CHECK(std::fabs(small[2] - 128.0f) < 1e-3f);
+    }
+
     // --- Handedness average: start again only when the hands change, not on every second-hand check ---
     CHECK(!restartHandednessAverage(1, 1, false));  // second-hand check found nothing: same tracked hand
     CHECK(!restartHandednessAverage(2, 2, false));

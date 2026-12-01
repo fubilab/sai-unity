@@ -465,12 +465,25 @@ HandPlacement placeHand(
     return result;
 }
 
-double minCycleMs(bool usePreviousLandmarks, bool handTracked, int throttleLevel, int searchIntervalMs) {
+double minCycleMs(bool usePreviousLandmarks, bool handTracked, int throttleLevel, int searchIntervalMs,
+        bool recentlyLost) {
     static const double kTrackingCycleMs[4] = {0.0, 0.0, 66.0, 150.0};
     static const double kSearchCycleMs[4] = {0.0, 200.0, 300.0, 500.0};
     const int level = std::max(0, std::min(3, throttleLevel));
-    if (usePreviousLandmarks || handTracked) return kTrackingCycleMs[level];
+    // a hand that was just lost is searched for at the tracking pace, so that it comes back quickly
+    if (usePreviousLandmarks || handTracked || recentlyLost) return kTrackingCycleMs[level];
     return std::max(static_cast<double>(searchIntervalMs), kSearchCycleMs[level]);
+}
+
+std::array<float, 3> recoveryCrop(float centerX, float centerY, float roiSize, int width, int height) {
+    const int squareSize = std::max(width, height);
+    const float padX = static_cast<float>((squareSize - width) / 2);
+    const float padY = static_cast<float>((squareSize - height) / 2);
+    const float shortSide = static_cast<float>(std::min(width, height));
+    const float side = std::max(static_cast<float>(kPalmInputSize), std::min(shortSide, roiSize * 1.6f));
+    const float x = std::max(padX, std::min(padX + width - side, centerX - side * 0.5f));
+    const float y = std::max(padY, std::min(padY + height - side, centerY - side * 0.5f));
+    return {{x, y, side}};
 }
 
 bool restartHandednessAverage(int handsBefore, int handsNow, bool firstHandIsNewDetection) {

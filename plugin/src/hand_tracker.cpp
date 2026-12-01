@@ -78,6 +78,14 @@ struct HandTracker::Impl {
     bool warnedFrameType = false;
     int consecutiveTimeouts = 0;
     int searchCropCounter = 0;
+    // Recovery after losing a tracked hand (Settings::recoveryMs): its last region and when it was lost
+    bool recovering = false;
+    Clock::time_point lostAt;
+    float lostX = 0.0f, lostY = 0.0f, lostSize = 0.0f;
+    bool recentlyLost() const {
+        return recovering && settings.recoveryMs > 0 &&
+            std::chrono::duration<double, std::milli>(Clock::now() - lostAt).count() < settings.recoveryMs;
+    }
     // Diagnostics of the palm input path (SAI_HAND_PALM_ECHO): inputs sent by the host and copies seen leaving the
     // XLinkIn node on the device
     long palmSent = 0;
@@ -275,7 +283,15 @@ std::shared_ptr<HandFrame> HandTracker::Impl::process(
         // The part of the (letterboxed) square image the palm model looks at: the whole square, or one square crop
         // of the frame per run, see Settings::searchCrops
         float cropX = 0.0f, cropY = 0.0f, cropSize = static_cast<float>(squareSize);
-        if (settings.searchCrops && width != height) {
+        const bool recoveringNow = recentlyLost();
+        if (recoveringNow) {
+            // look where the hand was lost (crop 4 in the log)
+            const auto crop = recoveryCrop(lostX, lostY, lostSize, width, height);
+            cropX = crop[0];
+            cropY = crop[1];
+            cropSize = crop[2];
+            result->palmCrop = 4;
+        } else if (settings.searchCrops && width != height) {
             const float side = static_cast<float>(std::min(width, height));
             const float spanX = static_cast<float>(width) - side;  // free room along the long side
             const float spanY = static_cast<float>(height) - side;
@@ -364,7 +380,7 @@ std::shared_ptr<HandFrame> HandTracker::Impl::process(
         for (HandRegion& hand : hands) palmToRoi(hand, cropSize, cropX, cropY);
         // Do not run the landmark model again on a candidate that it rejected a moment ago at the same place, unless
         // the palm model is clearly more sure this time
-        if (settings.rejectionMemoryMs > 0) {
+        if (settings.rejectionMemoryMs > 0 && !recoveringNow) {
             const auto now = Clock::now();
             const auto expiry = std::chrono::milliseconds(settings.rejectionMemoryMs);
             rejectedCandidates.erase(
@@ -447,7 +463,7 @@ std::shared_ptr<HandFrame> HandTracker::Impl::process(
                 settings.landmarkScoreThreshold);
             consecutiveTimeouts = 0;
             result->landmarkBestScore = std::max(result->landmarkBestScore, hand.lmScore);
-            if (!hand.hasLandmarks && hand.pdScore > 0.0f && settings.rejectionMemoryMs > 0) {
+            if (!hand.hasLandmarks && hand.pdScore > 0.0f && settings.rejectionMemoryMs > 0 && !recentlyLost()) {
                 // came from palm detection, not from tracking, and is no hand: remember it
                 if (rejectedCandidates.size() >= 16) rejectedCandidates.erase(rejectedCandidates.begin());
                 rejectedCandidates.push_back({hand.rectXCenter, hand.rectYCenter, hand.rectSize, hand.pdScore, Clock::now()});
@@ -470,6 +486,16 @@ std::shared_ptr<HandFrame> HandTracker::Impl::process(
             hands = {hands[0].lmScore > hands[1].lmScore ? hands[0] : hands[1]};
         }
     }
+
+    // A tracked hand was lost in this frame: remember where, to look there first (Settings::recoveryMs)
+    if (hands.empty() && handsInPreviousFrame > 0 && !handsFromLandmarks.empty()) {
+        recovering = true;
+        lostAt = Clock::now();
+        lostX = handsFromLandmarks[0].rectXCenter;
+        lostY = handsFromLandmarks[0].rectYCenter;
+        lostSize = handsFromLandmarks[0].rectSize;
+    }
+    if (!hands.empty()) recovering = false;
 
     handsFromLandmarks.clear();
     for (const HandRegion& hand : hands) handsFromLandmarks.push_back(roiFromLandmarks(hand));
@@ -690,7 +716,7 @@ void HandTracker::run() {
         // Pacing. While no hand is tracked only search at a modest rate, when hot also limit the tracking rate. The
         // check for a second hand while one is tracked keeps the tracking pace (see minCycleMs).
         double cycleMs = minCycleMs(impl.usePreviousLandmarks, impl.handsInPreviousFrame > 0, level,
-            impl.settings.searchIntervalMs);
+            impl.settings.searchIntervalMs, impl.recentlyLost());
         if (impl.consecutiveTimeouts >= impl.settings.stallTimeouts) cycleMs = std::max(cycleMs, 500.0); // do not hammer a stalled device
         if (impl.settings.pacing && cycleMs > 0.0) {
             const double since = millisecondsSince(impl.lastCycleStart);

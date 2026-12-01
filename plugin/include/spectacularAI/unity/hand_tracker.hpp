@@ -85,6 +85,10 @@ struct Settings {
     // candidate shows up at about the same place with a similar palm score: a spot of the scene (a poster, a hand-like
     // shadow) scores above the palm threshold again and again and would cost a landmark run each time. 0 = off.
     int rejectionMemoryMs = 3000;
+    // After a tracked hand is lost, palm detection looks around its last place, at the tracking pace, for this long
+    // (ms) instead of cycling through the search crops at the idle search pace: the hand comes back within a result
+    // or two instead of 0.2-1 s. 0 = off.
+    int recoveryMs = 1000;
     // A network answer later than this counts as a timeout, and this many timeouts in a row as a stall. The device
     // firmware sometimes stops running the palm network for good (see README); the sooner it is reported, the sooner
     // the session can be restarted. Normal answers on the ARML: palm <= 117 ms, landmarks <= 142 ms (82 000 runs).
