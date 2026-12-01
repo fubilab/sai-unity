@@ -19,6 +19,7 @@ parser.add_argument("--arm-exit", type=float, default=-0.55)
 parser.add_argument("--leg-enter", type=float, default=-0.35)
 parser.add_argument("--leg-exit", type=float, default=-0.45)
 parser.add_argument("--confirm", type=int, default=2)
+parser.add_argument("--hidden-hold", type=int, default=8, help="results a movement keeps its state while its joints are hidden")
 parser.add_argument("--leg-reference", choices=["knee", "hip"], default="hip",
                     help="leg raised: knee above the other knee, or above its own hip")
 parser.add_argument("--outside-image-visible", action="store_true", help="also count joints outside the image (old rule)")
@@ -40,6 +41,7 @@ if args.cues:
 
 active = {m: False for m in list(RULES) + ["BothArmsRaised"]}
 disagree = {m: 0 for m in RULES}
+hidden = {m: 0 for m in RULES}
 events, lifts = [], 0
 for row in rows:
     j = np.asarray(row["joints"]).reshape(17, 3)
@@ -55,9 +57,14 @@ for row in rows:
     for movement, (joint, reference, kind) in RULES.items():
         enter = args.arm_enter if kind == "arm" else args.leg_enter
         exit_ = args.arm_exit if kind == "arm" else args.leg_exit
-        raw = False
         if body and v[joint] and v[reference]:
+            hidden[movement] = 0
             raw = float(np.dot(p[joint] - p[reference], axis / torso) / torso) > (exit_ if active[movement] else enter)
+        elif hidden[movement] < args.hidden_hold:
+            hidden[movement] += 1
+            continue
+        else:
+            raw = False
         if raw == active[movement]:
             disagree[movement] = 0
             continue
