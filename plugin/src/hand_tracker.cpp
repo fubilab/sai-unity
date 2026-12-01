@@ -636,6 +636,11 @@ HandTrackerStatus HandTracker::getStatus() const {
     return _status;
 }
 
+void HandTracker::setOn(bool on) {
+    if (!on && _on.load()) _restartRequested = true;
+    _on = on;
+}
+
 void HandTracker::offerFrame(const std::shared_ptr<dai::ImgFrame>& frame, bool waitUntilProcessed) {
     _frames.offer(frame, waitUntilProcessed);
 }
@@ -658,6 +663,16 @@ void HandTracker::run() {
             impl.handsFromLandmarks.clear();
             impl.handsInPreviousFrame = 0;
             impl.lastSequence = -1;
+            impl.consecutiveTimeouts = 0;
+        }
+        // Switched off: keep taking the frames (an offline replay waits for them), run nothing
+        if (!_on.load()) {
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                _status.stalled = false;
+            }
+            if (_frames.take(100)) _frames.done();
+            continue;
         }
         // Heat: the dispatcher watches the chip temperature, the work is reduced when it is high
         const int level = impl.endpoints.throttleLevel ? impl.endpoints.throttleLevel() : 0;

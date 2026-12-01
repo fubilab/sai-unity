@@ -191,6 +191,12 @@ extern "C"
         float* chipTemperature,
         int* throttleLevel,
         bool* stalled);
+    /**
+     * Switches the trackers on or off while the session runs, without restarting it. A tracker that is off gets no
+     * network inputs and publishes no results; the next "on" starts with a search. A tracker that is not built in
+     * (see the Configuration) is ignored.
+     */
+    EXPORT_API void sai_depthai_session_set_tracking(SessionWrapper* sessionHandle, bool handsOn, bool skeletonOn);
     /** True when an offline replay (SAI_HAND_REPLAY) has processed all frames */
     EXPORT_API bool sai_depthai_session_hand_replay_finished(const SessionWrapper* sessionHandle);
 

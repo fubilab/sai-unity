@@ -547,6 +547,7 @@ int sai_depthai_session_get_hand_frame(
     assert(sessionHandle);
     const saiHandTracking::HandTracker* tracker = sessionHandle->getHandTracker();
     if (tracker == nullptr) return -2;
+    if (!tracker->isOn()) return -1;
     const std::shared_ptr<const saiHandTracking::HandFrame> frame = tracker->getLatest();
     if (!frame || frame->sequence <= afterSequence) return -1;
 
@@ -610,6 +611,12 @@ bool sai_depthai_session_get_hand_status(
     if (throttleLevel) *throttleLevel = frames ? frames->throttleLevel() : 0;
     if (stalled) *stalled = status.stalled;
     return true;
+}
+
+void sai_depthai_session_set_tracking(SessionWrapper* sessionHandle, bool handsOn, bool skeletonOn) {
+    assert(sessionHandle);
+    (void)skeletonOn;
+    if (saiHandTracking::HandTracker* hands = sessionHandle->getHandTracker()) hands->setOn(handsOn);
 }
 
 bool sai_depthai_session_hand_replay_finished(const SessionWrapper* sessionHandle) {

@@ -135,6 +135,13 @@ public:
     void offerFrame(const std::shared_ptr<dai::ImgFrame>& frame, bool waitUntilProcessed) override;
     void restartTracking() override { _restartRequested = true; }
 
+    /**
+     * Off: the networks get no inputs and no new results are published; the tracking state is reset so that the next
+     * "on" starts with a search. The worker keeps taking the frames. Thread safe.
+     */
+    void setOn(bool on);
+    bool isOn() const { return _on.load(); }
+
 private:
     struct Impl;
     void run();
@@ -146,6 +153,7 @@ private:
     HandTrackerStatus _status;
     std::atomic<bool> _stop{false};
     std::atomic<bool> _restartRequested{false};
+    std::atomic<bool> _on{true};
     saiTracking::FrameSlot _frames;
     std::thread _thread;
 };

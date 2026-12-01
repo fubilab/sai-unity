@@ -310,7 +310,9 @@ std::string gestureName(int gesture) {
 int main(int argc, char *argv[]) {
     // usage: main_depthai [palm_detection.blob hand_landmark.blob]
     // environment: SAI_RECORD_DIR, SAI_RUN_SECONDS, SAI_IR_PROJECTOR (0..1), SAI_HAND_NO_DEPTH,
-    //              SAI_HAND_REPLAY (color.raw), SAI_HAND_LOG (jsonl), SAI_HAND_TRACKING_DEBUG
+    //              SAI_HAND_REPLAY (color.raw), SAI_HAND_LOG (jsonl), SAI_HAND_TRACKING_DEBUG,
+    //              SAI_TRACKING (hands|skeleton|both|none, default both): which trackers run at the start,
+    //              SAI_TRACKING_TOGGLE_S (n): switch between hands and skeleton every n seconds
     ConfigurationWrapper config;
     config.lowLatency = true;
     config.useColor = true;
@@ -386,6 +388,16 @@ int main(int argc, char *argv[]) {
         recordVio.open(recordDir + "/vio.jsonl");
         std::cout << "recording to " << recordDir << std::endl;
     }
+    // Runtime switches: which trackers are fed (sai_depthai_session_set_tracking)
+    const auto applyTrackingMode = [session](const std::string& mode) {
+        sai_depthai_session_set_tracking(session, mode == "hands" || mode == "both", mode == "skeleton" || mode == "both");
+        std::cout << "tracking mode: " << mode << std::endl;
+    };
+    applyTrackingMode(std::getenv("SAI_TRACKING") ? std::string(std::getenv("SAI_TRACKING")) : std::string("both"));
+    const int toggleSeconds = std::getenv("SAI_TRACKING_TOGGLE_S") ? std::atoi(std::getenv("SAI_TRACKING_TOGGLE_S")) : 0;
+    auto nextToggle = std::chrono::steady_clock::now() + std::chrono::seconds(toggleSeconds);
+    bool toggledToHands = false;
+
     int runSeconds = replaying ? 3600 : 30;
     if (const char* runSecondsEnv = std::getenv("SAI_RUN_SECONDS")) runSeconds = std::max(1, std::atoi(runSecondsEnv));
 
@@ -446,6 +458,12 @@ int main(int argc, char *argv[]) {
                 }
             }
             sai_color_frame_release(colorFrame);
+        }
+
+        if (toggleSeconds > 0 && std::chrono::steady_clock::now() >= nextToggle) {
+            toggledToHands = !toggledToHands;
+            applyTrackingMode(toggledToHands ? "hands" : "skeleton");
+            nextToggle = std::chrono::steady_clock::now() + std::chrono::seconds(toggleSeconds);
         }
 
         if (config.enableHandTracking) {
