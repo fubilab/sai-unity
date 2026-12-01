@@ -12,6 +12,8 @@
 #include <thread>
 #include <string>
 #include <fstream>
+#include <cstdio>
+#include <iomanip>
 #include <cstdlib>
 #include <cstring>
 
@@ -296,6 +298,34 @@ void drawSkeleton(std::vector<std::uint8_t>& pixels, int width, int height, cons
     }
 }
 
+void drawRectangle(std::vector<std::uint8_t>& pixels, int width, int height, int x0, int y0, int x1, int y1,
+        std::uint8_t blue, std::uint8_t green, std::uint8_t red, int thickness) {
+    drawLine(pixels, width, height, x0, y0, x1, y0, blue, green, red, thickness);
+    drawLine(pixels, width, height, x1, y0, x1, y1, blue, green, red, thickness);
+    drawLine(pixels, width, height, x1, y1, x0, y1, blue, green, red, thickness);
+    drawLine(pixels, width, height, x0, y1, x0, y0, blue, green, red, thickness);
+}
+
+// Annotated preview for a viewer on another machine (SAI_PREVIEW_FILE): binary PPM with a status comment, written to a
+// temporary file and renamed so that a reader never sees half a frame
+void writePreviewPpm(const std::string& path, const std::vector<std::uint8_t>& bgra, int width, int height,
+        const std::string& status) {
+    const std::string temporary = path + ".tmp";
+    {
+        std::ofstream out(temporary, std::ios::binary);
+        if (!out) return;
+        out << "P6\n# " << status << "\n" << width << " " << height << "\n255\n";
+        std::vector<std::uint8_t> rgb(static_cast<std::size_t>(width) * height * 3);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(width) * height; ++i) {
+            rgb[i * 3] = bgra[i * 4 + 2];
+            rgb[i * 3 + 1] = bgra[i * 4 + 1];
+            rgb[i * 3 + 2] = bgra[i * 4];
+        }
+        out.write(reinterpret_cast<const char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+    }
+    std::rename(temporary.c_str(), path.c_str());
+}
+
 void convertPlanarRgbToBgra(
         const std::uint8_t* planar,
         int width,
@@ -333,7 +363,8 @@ int main(int argc, char *argv[]) {
     //              SAI_HAND_REPLAY (color.raw), SAI_HAND_LOG (jsonl), SAI_HAND_TRACKING_DEBUG,
     //              SAI_TRACKING (hands|skeleton|both|none, default both): which trackers run at the start,
     //              SAI_TRACKING_TOGGLE_S (n): switch between hands and skeleton every n seconds,
-    //              SAI_SKELETON_MODEL (MoveNet blob): enables skeleton tracking, SAI_SKELETON_LOG (jsonl)
+    //              SAI_SKELETON_MODEL (MoveNet blob): enables skeleton tracking, SAI_SKELETON_LOG (jsonl),
+    //              SAI_PREVIEW_FILE (path): annotated preview frames (PPM) for a remote viewer, SAI_PREVIEW_FPS (5)
     ConfigurationWrapper config;
     config.lowLatency = true;
     config.useColor = true;
@@ -434,8 +465,16 @@ int main(int argc, char *argv[]) {
     std::vector<PreviewHand> latestHands;
     int64_t lastSkeletonSequence = -1;
     std::vector<float> skeletonBuffer(static_cast<std::size_t>(sai_skeleton_tracking_float_stride()));
-    std::vector<float> latestSkeleton;  // 17 x (x, y, score) when a person is found
+    std::vector<float> latestSkeleton;  // 17 x (x, y, score) of the latest result
+    bool latestPersonFound = false;
+    float latestTorsoScore = 0.0f;
+    std::array<float, 4> latestSkeletonCrop{};  // x min, y min, x max, y max, normalised
     int skeletonFrames = 0;
+    int skeletonRate = 0;
+    const char* previewFile = std::getenv("SAI_PREVIEW_FILE");
+    const int previewFps = std::max(1, std::getenv("SAI_PREVIEW_FPS") ? std::atoi(std::getenv("SAI_PREVIEW_FPS")) : 5);
+    auto nextPreviewWrite = std::chrono::steady_clock::now();
+    std::vector<std::uint8_t> previewCopy;
     auto nextSkeletonStatus = std::chrono::steady_clock::now();
     double latestHandLatency = 0.0;
     std::vector<std::uint8_t> previewPixels;
@@ -547,17 +586,46 @@ int main(int argc, char *argv[]) {
                     static_cast<int>(skeletonBuffer.size())) > 0) {
                 lastSkeletonSequence = skeletonSequence;
                 ++skeletonFrames;
-                if (skeletonBuffer[0] > 0.5f) latestSkeleton.assign(skeletonBuffer.begin() + 6, skeletonBuffer.end());
-                else latestSkeleton.clear();
+                latestPersonFound = skeletonBuffer[0] > 0.5f;
+                latestTorsoScore = skeletonBuffer[1];
+                std::copy(skeletonBuffer.begin() + 2, skeletonBuffer.begin() + 6, latestSkeletonCrop.begin());
+                latestSkeleton.assign(skeletonBuffer.begin() + 6, skeletonBuffer.end());
             }
             if (std::chrono::steady_clock::now() >= nextSkeletonStatus) {
                 bool stalled = false;
                 sai_depthai_session_get_skeleton_status(session, &stalled);
-                std::cout << "skeleton: person " << (latestSkeleton.empty() ? 0 : 1) << ", " << skeletonFrames
+                std::cout << "skeleton: person " << (latestPersonFound ? 1 : 0) << ", " << skeletonFrames
                     << " results/s" << (stalled ? " STALLED" : "") << std::endl;
+                skeletonRate = skeletonFrames;
                 skeletonFrames = 0;
                 nextSkeletonStatus = std::chrono::steady_clock::now() + std::chrono::seconds(1);
             }
+        }
+
+        if (previewFile != nullptr && hasColorFrame && std::chrono::steady_clock::now() >= nextPreviewWrite) {
+            nextPreviewWrite = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000 / previewFps);
+            previewCopy = previewPixels;
+            for (const PreviewHand& hand : latestHands) drawHand(previewCopy, colorWidth, colorHeight, hand);
+            std::ostringstream status;
+            status << std::fixed << std::setprecision(2);
+            if (config.enableSkeletonTracking && !latestSkeleton.empty()) {
+                // the part of the image the network looked at (yellow), the skeleton, and a border: green when a person
+                // is found, red when not
+                drawRectangle(previewCopy, colorWidth, colorHeight,
+                    imageCoordinate(latestSkeletonCrop[0], colorWidth), imageCoordinate(latestSkeletonCrop[1], colorHeight),
+                    imageCoordinate(latestSkeletonCrop[2], colorWidth), imageCoordinate(latestSkeletonCrop[3], colorHeight),
+                    0, 255, 255, 2);
+                drawSkeleton(previewCopy, colorWidth, colorHeight, latestSkeleton);
+                drawRectangle(previewCopy, colorWidth, colorHeight, 2, 2, colorWidth - 3, colorHeight - 3,
+                    0, latestPersonFound ? 200 : 0, latestPersonFound ? 0 : 220, 4);
+                int visible = 0;
+                for (int joint = 0; joint < 17; ++joint) visible += latestSkeleton[joint * 3 + 2] >= 0.3f ? 1 : 0;
+                status << "person " << (latestPersonFound ? 1 : 0) << " torso " << latestTorsoScore << " joints "
+                    << visible << "/17 skeleton " << skeletonRate << "/s";
+            }
+            if (config.enableHandTracking) status << " hands " << latestHands.size();
+            status << " frame " << colorSequence;
+            writePreviewPpm(previewFile, previewCopy, colorWidth, colorHeight, status.str());
         }
 
 #ifdef _WIN32
@@ -572,7 +640,7 @@ int main(int argc, char *argv[]) {
                 for (const PreviewHand& hand : latestHands) {
                     drawHand(previewPixels, colorWidth, colorHeight, hand);
                 }
-                if (!latestSkeleton.empty()) drawSkeleton(previewPixels, colorWidth, colorHeight, latestSkeleton);
+                if (latestPersonFound) drawSkeleton(previewPixels, colorWidth, colorHeight, latestSkeleton);
                 std::ostringstream title;
                 title << "SpectacularAI native hand tracking - frame=" << colorSequence
                     << " hands=" << latestHands.size() << " latency=" << static_cast<int>(latestHandLatency) << "ms";
