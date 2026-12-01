@@ -180,8 +180,25 @@ order), `SAI_SKELETON_NN_TIMEOUT_MS`. Harness `main_depthai`: `SAI_SKELETON_MODE
 it in the Windows preview), `SAI_TRACKING=hands|skeleton|both|none` (start), `SAI_TRACKING_TOGGLE_S=<n>` (switch
 between hands and skeleton every n s).
 
-Measured on the ARML (2026-12-01, VIO on, nobody in view, colour camera 30 fps): skeleton only ~20 results/s,
-latency ~97 ms (frame arrival -> joints), no timeouts in 40 s.
+Measured on the ARML (2026-12-01, VIO on, colour camera 30 fps): skeleton only ~20 results/s, latency ~97-100 ms
+(frame arrival -> joints). A cued 70 s recording of one person at 2-3 m (`arml_skeleton_session.sh rec 70 1` with
+`skeleton_cues.ps1` speaking the movements on the PC): person found in 1240 of 1269 results, no timeouts.
+
+Model check (`compare_openvino.py`: the same frames and crops through MoveNet FP32 with OpenVINO on the ARML's CPU,
+joints with a score >= 0.6): OAK vs OpenVINO-RGB median 0.020 (image widths), vs OpenVINO-BGR 0.023, while
+OpenVINO-RGB vs -BGR differ by only 0.004; no systematic offset (<= 0.003); hips and wrists 0.004-0.012, face and
+ankles ~0.03. So the crop and decoding are right, the colour order (RGB, the default) matters little, and the rest is
+most likely the FP16 blob vs the FP32 model. Movement tuning on the same recording: `analyze_movements.py` (measures per
+cue window) and `simulate_movements.py` (the Unity detector rules); the PC and ARML clocks differed by 2.0 s
+(`--offset`).
+
+Stall test with section switching (`arml_skeleton_stress_runs.sh`, idle stress, 120 s runs): hand section with the
+skeleton network built in but idle 2/5 runs stalled (palm), switching hands/skeleton every 10 s 1/5 (the skeleton
+network, 34 s): switching does not make the stall more likely, and the skeleton network can hang too.
+
+Live preview for recordings: `SAI_PREVIEW_FILE=/dev/shm/sai_preview.ppm` (harness) + `preview_stream.py` (ARML) +
+`remote_preview.py` (viewer on a Windows PC, over ssh): camera image, skeleton, the crop (yellow), a green/red border
+for person found or not, status line.
 
 ## Run C++ examples (for debugging/testing)
 1. Live example with DepthAI devices. Connect DepthAI device and then run
