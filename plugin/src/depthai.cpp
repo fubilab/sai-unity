@@ -114,7 +114,9 @@ PipelineWrapper* sai_depthai_pipeline_build(
             : std::make_shared<spectacularAI::daiPlugin::Pipeline>(*pipeline, config);
 
         const bool handTrackingRequested = configuration->enableHandTracking;
-        const bool wantColor = configuration->useColor || handTrackingRequested;
+        const bool skeletonTrackingEnabled = configuration->enableSkeletonTracking;
+        const bool trackingRequested = handTrackingRequested || skeletonTrackingEnabled;
+        const bool wantColor = configuration->useColor || trackingRequested;
         int previewWidth = 0;
         int previewHeight = 0;
         if (wantColor) {
@@ -122,7 +124,7 @@ PipelineWrapper* sai_depthai_pipeline_build(
             handle->color->setInterleaved(false);
             // The color camera is a main heat source of the device. Hand tracking does not need 30 fps.
             const int colorFps = envInt("SAI_HAND_COLOR_FPS", configuration->handTrackingColorFps);
-            if (handTrackingRequested && colorFps > 0) handle->color->setFps(static_cast<float>(colorFps));
+            if (trackingRequested && colorFps > 0) handle->color->setFps(static_cast<float>(colorFps));
             // Experiment: bias the auto exposure (-9..9), e.g. darker when the projector lights the hands
             if (const char* compensation = std::getenv("SAI_HAND_AE_COMPENSATION")) {
                 handle->color->initialControl.setAutoExposureCompensation(std::atoi(compensation));
@@ -150,6 +152,10 @@ PipelineWrapper* sai_depthai_pipeline_build(
             (configuration->handTrackingPalmModelPath == nullptr || configuration->handTrackingPalmModelPath[0] == '\0' ||
              configuration->handTrackingLandmarkModelPath == nullptr || configuration->handTrackingLandmarkModelPath[0] == '\0')) {
             throw std::runtime_error("Hand tracking requires the palm detection and hand landmark model paths.");
+        }
+        if (skeletonTrackingEnabled &&
+            (configuration->skeletonTrackingModelPath == nullptr || configuration->skeletonTrackingModelPath[0] == '\0')) {
+            throw std::runtime_error("Skeleton tracking requires the skeleton model path.");
         }
 
         bool depthEnabled = false;
@@ -232,6 +238,19 @@ PipelineWrapper* sai_depthai_pipeline_build(
             }
         }
 
+        if (skeletonTrackingEnabled) {
+            // Skeleton (MoveNet): host sends the 192 x 192 crop around the person, receives the 17 joints
+            auto skeletonInput = pipeline->create<dai::node::XLinkIn>();
+            skeletonInput->setStreamName("sai_skeleton_input");
+            auto skeletonNetwork = pipeline->create<dai::node::NeuralNetwork>();
+            skeletonNetwork->setBlobPath(configuration->skeletonTrackingModelPath);
+            skeletonNetwork->setNumInferenceThreads(1);
+            skeletonInput->out.link(skeletonNetwork->input);
+            auto skeletonOutput = pipeline->create<dai::node::XLinkOut>();
+            skeletonOutput->setStreamName("sai_skeleton");
+            skeletonNetwork->out.link(skeletonOutput->input);
+        }
+
         // Diagnostics: stream the left mono camera (the VIO input) to log its exposure, ISO and brightness
         if (envEnabled("SAI_DEBUG_MONO") && handle->monoLeft) {
             auto monoDebug = pipeline->create<dai::node::XLinkOut>();
@@ -295,7 +314,32 @@ PipelineWrapper* sai_depthai_pipeline_build(
         std::shared_ptr<dai::DataOutputQueue> colorOutput =
             (wantColor && !envEnabled("SAI_HAND_NO_PREVIEW")) ? device->getOutputQueue("sai_color", 1, false) : nullptr;
 
-        HandTrackingSetup handTracking;
+        TrackingSetup tracking;
+        if (trackingRequested) {
+            tracking.intrinsics = readColorIntrinsics(*device, previewWidth, previewHeight);
+            std::shared_ptr<dai::Device> deviceForTemperature = device;
+            tracking.chipTemperature = [deviceForTemperature]() {
+                return deviceForTemperature->getChipTemperature().average;
+            };
+            tracking.frames.throttleStartC = static_cast<float>(
+                envInt("SAI_HAND_THROTTLE_START_C", static_cast<int>(tracking.frames.throttleStartC)));
+            // Testing and diagnostics, see README
+            tracking.frames.replayPath = envString("SAI_HAND_REPLAY");
+            tracking.frames.replayRealtime = envEnabled("SAI_HAND_REPLAY_REALTIME");
+            tracking.frames.replayLoop = envEnabled("SAI_HAND_REPLAY_LOOP");
+        }
+        if (skeletonTrackingEnabled) {
+            SkeletonTrackingSetup& skeleton = tracking.skeleton;
+            skeleton.enabled = true;
+            skeleton.endpoints.input = device->getInputQueue("sai_skeleton_input", 4, false);
+            skeleton.endpoints.output = device->getOutputQueue("sai_skeleton", 4, false);
+            skeleton.settings.logPath = envString("SAI_SKELETON_LOG");
+            skeleton.settings.inputBgr = envInt("SAI_SKELETON_BGR", skeleton.settings.inputBgr ? 1 : 0) != 0;
+            skeleton.settings.pacing = tracking.frames.replayPath.empty();
+            skeleton.settings.networkTimeoutMs =
+                std::max(100, envInt("SAI_SKELETON_NN_TIMEOUT_MS", skeleton.settings.networkTimeoutMs));
+        }
+        HandTrackingSetup& handTracking = tracking.hands;
         if (handTrackingEnabled) {
             if (depthEnabled && configuration->handTrackingIrProjectorIntensity > 0.0f) {
                 if (!device->setIrLaserDotProjectorIntensity(configuration->handTrackingIrProjectorIntensity)) {
@@ -332,13 +376,6 @@ PipelineWrapper* sai_depthai_pipeline_build(
                 };
             }
             if (depthEnabled) handTracking.endpoints.depth = device->getOutputQueue("sai_hand_depth", 2, false);
-            handTracking.intrinsics = readColorIntrinsics(*device, previewWidth, previewHeight);
-            {
-                std::shared_ptr<dai::Device> deviceForTemperature = device;
-                handTracking.chipTemperature = [deviceForTemperature]() {
-                    return deviceForTemperature->getChipTemperature().average;
-                };
-            }
             handTracking.settings.searchIntervalMs =
                 envInt("SAI_HAND_SEARCH_INTERVAL_MS", handTracking.settings.searchIntervalMs);
             handTracking.settings.searchCrops = envInt("SAI_HAND_SEARCH_CROPS", 1) != 0;
@@ -349,24 +386,18 @@ PipelineWrapper* sai_depthai_pipeline_build(
                 // percent, for experiments: a lower threshold gives more candidates
                 handTracking.settings.palmScoreThreshold = std::max(0.05f, std::min(0.95f, static_cast<float>(std::atoi(threshold)) / 100.0f));
             }
-            handTracking.frames.throttleStartC = static_cast<float>(
-                envInt("SAI_HAND_THROTTLE_START_C", static_cast<int>(handTracking.frames.throttleStartC)));
             handTracking.settings.maxHands = std::max(1, std::min(2, configuration->handTrackingMaxHands));
             handTracking.settings.solo = handTracking.settings.maxHands == 1;
-            // Testing and diagnostics, see README
-            handTracking.frames.replayPath = envString("SAI_HAND_REPLAY");
-            handTracking.frames.replayRealtime = envEnabled("SAI_HAND_REPLAY_REALTIME");
-            handTracking.frames.replayLoop = envEnabled("SAI_HAND_REPLAY_LOOP");
-            handTracking.settings.pacing = handTracking.frames.replayPath.empty();
+            handTracking.settings.pacing = tracking.frames.replayPath.empty();
             handTracking.settings.logPath = envString("SAI_HAND_LOG");
             if (envEnabled("SAI_HAND_TRACKING_DEBUG")) {
-                std::clog << "[sai-hand] color intrinsics fx=" << handTracking.intrinsics.fx
-                    << " fy=" << handTracking.intrinsics.fy << " cx=" << handTracking.intrinsics.cx
-                    << " cy=" << handTracking.intrinsics.cy << " depth=" << (depthEnabled ? "on" : "off") << std::endl;
+                std::clog << "[sai-hand] color intrinsics fx=" << tracking.intrinsics.fx
+                    << " fy=" << tracking.intrinsics.fy << " cx=" << tracking.intrinsics.cx
+                    << " cy=" << tracking.intrinsics.cy << " depth=" << (depthEnabled ? "on" : "off") << std::endl;
             }
         }
 
-        return new PipelineWrapper(handle, pipeline, device, colorFrames, colorOutput, std::move(handTracking));
+        return new PipelineWrapper(handle, pipeline, device, colorFrames, colorOutput, std::move(tracking));
     } catch (const std::exception &e) {
         copyError(errorMsg, e.what());
     } catch (...) {
@@ -412,21 +443,31 @@ SessionWrapper* sai_depthai_pipeline_start_session(PipelineWrapper* pipelineHand
         }
 
         std::unique_ptr<saiHandTracking::HandTracker> handTracker;
+        std::unique_ptr<saiSkeletonTracking::SkeletonTracker> skeletonTracker;
         std::unique_ptr<saiTracking::FrameDispatcher> frameDispatcher;
-        const HandTrackingSetup& handTracking = pipelineHandle->getHandTracking();
+        const TrackingSetup& tracking = pipelineHandle->getTracking();
         std::shared_ptr<ColorFrameQueue> colorFrames = pipelineHandle->getColorFrames();
-        if (handTracking.enabled) {
+        if (tracking.any()) {
             frameDispatcher.reset(new saiTracking::FrameDispatcher(
-                handTracking.frames, pipelineHandle->getColorOutput(), handTracking.chipTemperature, colorFrames));
+                tracking.frames, pipelineHandle->getColorOutput(), tracking.chipTemperature, colorFrames));
             const saiTracking::FrameDispatcher* frames = frameDispatcher.get();
-            saiHandTracking::Endpoints endpoints = handTracking.endpoints;
-            endpoints.throttleLevel = [frames]() { return frames->throttleLevel(); };
-            handTracker.reset(new saiHandTracking::HandTracker(handTracking.settings, endpoints, handTracking.intrinsics));
-            frameDispatcher->addConsumer(handTracker.get());
+            const auto throttleLevel = [frames]() { return frames->throttleLevel(); };
+            if (tracking.hands.enabled) {
+                saiHandTracking::Endpoints endpoints = tracking.hands.endpoints;
+                endpoints.throttleLevel = throttleLevel;
+                handTracker.reset(new saiHandTracking::HandTracker(tracking.hands.settings, endpoints, tracking.intrinsics));
+                frameDispatcher->addConsumer(handTracker.get());
+            }
+            if (tracking.skeleton.enabled) {
+                saiSkeletonTracking::SkeletonTracker::Endpoints endpoints = tracking.skeleton.endpoints;
+                endpoints.throttleLevel = throttleLevel;
+                skeletonTracker.reset(new saiSkeletonTracking::SkeletonTracker(tracking.skeleton.settings, endpoints));
+                frameDispatcher->addConsumer(skeletonTracker.get());
+            }
         }
         // the session starts the dispatcher once it owns the trackers
         return new SessionWrapper(std::move(session), colorFrames, pipelineHandle->getColorOutput(),
-            std::move(handTracker), std::move(frameDispatcher));
+            std::move(handTracker), std::move(skeletonTracker), std::move(frameDispatcher), tracking.intrinsics);
     } catch(const std::exception &e) {
         copyError(errorMsg, e.what());
     } catch (...) {
@@ -615,8 +656,72 @@ bool sai_depthai_session_get_hand_status(
 
 void sai_depthai_session_set_tracking(SessionWrapper* sessionHandle, bool handsOn, bool skeletonOn) {
     assert(sessionHandle);
-    (void)skeletonOn;
     if (saiHandTracking::HandTracker* hands = sessionHandle->getHandTracker()) hands->setOn(handsOn);
+    if (saiSkeletonTracking::SkeletonTracker* skeleton = sessionHandle->getSkeletonTracker()) skeleton->setOn(skeletonOn);
+}
+
+int sai_skeleton_tracking_float_stride() {
+    return saiSkeletonTracking::kSkeletonFloatStride;
+}
+
+int sai_depthai_session_get_skeleton_frame(
+        const SessionWrapper* sessionHandle,
+        int64_t afterSequence,
+        int64_t* sequence,
+        double* deviceTimestamp,
+        double* latencyMs,
+        float* buffer,
+        int bufferFloats) {
+    assert(sessionHandle);
+    const saiSkeletonTracking::SkeletonTracker* tracker = sessionHandle->getSkeletonTracker();
+    if (tracker == nullptr) return -2;
+    if (!tracker->isOn()) return -1;
+    const std::shared_ptr<const saiSkeletonTracking::SkeletonFrame> frame = tracker->getLatest();
+    if (!frame || frame->sequence <= afterSequence) return -1;
+    if (buffer == nullptr || bufferFloats < saiSkeletonTracking::kSkeletonFloatStride) return -1;
+
+    if (sequence) *sequence = frame->sequence;
+    if (deviceTimestamp) *deviceTimestamp = frame->deviceTimestamp;
+    if (latencyMs) *latencyMs = frame->latencyMs;
+    const saiSkeletonTracking::SkeletonResult& r = frame->result;
+    const float width = static_cast<float>(std::max(1, frame->width));
+    const float height = static_cast<float>(std::max(1, frame->height));
+    buffer[0] = r.personFound ? 1.0f : 0.0f;
+    buffer[1] = r.torsoScore;
+    buffer[2] = r.crop.x / width;
+    buffer[3] = r.crop.y / height;
+    buffer[4] = (r.crop.x + r.crop.size) / width;
+    buffer[5] = (r.crop.y + r.crop.size) / height;
+    std::copy(r.joints.begin(), r.joints.end(), buffer + 6);
+    return 1;
+}
+
+bool sai_depthai_session_get_skeleton_status(const SessionWrapper* sessionHandle, bool* stalled) {
+    assert(sessionHandle);
+    const saiSkeletonTracking::SkeletonTracker* tracker = sessionHandle->getSkeletonTracker();
+    if (tracker == nullptr) return false;
+    if (stalled) *stalled = tracker->stalled();
+    return true;
+}
+
+bool sai_depthai_session_get_color_info(
+        const SessionWrapper* sessionHandle,
+        float* intrinsics,
+        int* width,
+        int* height) {
+    assert(sessionHandle);
+    if (!sessionHandle->getFrameDispatcher()) return false;
+    const saiHandTracking::Intrinsics& k = sessionHandle->getColorIntrinsics();
+    if (intrinsics) {
+        intrinsics[0] = k.fx;
+        intrinsics[1] = k.fy;
+        intrinsics[2] = k.cx;
+        intrinsics[3] = k.cy;
+    }
+    const std::shared_ptr<dai::ImgFrame> color = sessionHandle->getColorFrames()->getLatest();
+    if (width) *width = color ? static_cast<int>(color->getWidth()) : 0;
+    if (height) *height = color ? static_cast<int>(color->getHeight()) : 0;
+    return k.valid();
 }
 
 bool sai_depthai_session_hand_replay_finished(const SessionWrapper* sessionHandle) {

@@ -22,6 +22,7 @@ set(PLUGIN_SRC
   src/hand_tracker.cpp
   src/frame_dispatcher.cpp
   src/skeleton_tracking.cpp
+  src/skeleton_tracker.cpp
 )
 
 set(PLUGIN_LIBS

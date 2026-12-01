@@ -157,6 +157,32 @@ Notes
     VIO only / VIO + hand tracking runs of 4 minutes, and `analyze_isolation_runs.py` summarizes IMU warnings, VIO
     outputs and drift of each. Env: `SAI_VIO_TRACKER_MASKS`, `SAI_MAPPING=1` (mapping API, off like in Unity).
 
+## Skeleton tracking
+
+One person's skeleton (17 joints, MoveNet SinglePose Lightning, `movenet_singlepose_lightning_U8_transpose.blob` from
+[depthai_movenet](https://github.com/geaxgx/depthai_movenet)) on the same OAK-D, next to the VIO and the hand
+tracking. Enabled with `enableSkeletonTracking` + `skeletonTrackingModelPath` in the configuration (appended fields).
+A worker thread (`SkeletonTracker`) sends a 192 x 192 crop around the person to the network and decodes the joints;
+the crop follows the person like in depthai_movenet's host mode (Google's "crop region" logic, `skeleton_tracking.cpp`,
+unit tests `main_skeleton_tracking`) and goes back to the whole frame when the torso is not visible.
+
+Colour frames are read once by `FrameDispatcher` and handed to the hand and skeleton trackers (and to Unity); it also
+watches the chip temperature for both. `sai_depthai_session_set_tracking(session, handsOn, skeletonOn)` switches each
+tracker on or off while the session runs, without restarting it: a tracker that is off sends nothing to its networks.
+
+Exports: `sai_skeleton_tracking_float_stride` (57), `sai_depthai_session_get_skeleton_frame` (person found, torso
+score, crop, 17 x (x, y, score) normalised to the colour image; the person's own left/right),
+`sai_depthai_session_get_skeleton_status` (stalled), `sai_depthai_session_get_color_info` (intrinsics and size of the
+frames the trackers see).
+
+Environment (diagnostics): `SAI_SKELETON_LOG` (JSON lines per result), `SAI_SKELETON_BGR=1` (swap the input colour
+order), `SAI_SKELETON_NN_TIMEOUT_MS`. Harness `main_depthai`: `SAI_SKELETON_MODEL=<blob>` enables the skeleton (draws
+it in the Windows preview), `SAI_TRACKING=hands|skeleton|both|none` (start), `SAI_TRACKING_TOGGLE_S=<n>` (switch
+between hands and skeleton every n s).
+
+Measured on the ARML (2026-12-01, VIO on, nobody in view, colour camera 30 fps): skeleton only ~20 results/s,
+latency ~97 ms (frame arrival -> joints), no timeouts in 40 s.
+
 ## Run C++ examples (for debugging/testing)
 1. Live example with DepthAI devices. Connect DepthAI device and then run
 ```

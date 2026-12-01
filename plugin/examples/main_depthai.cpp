@@ -276,6 +276,26 @@ void drawHand(
     }
 }
 
+// MoveNet joints: 17 x (x, y normalised, score); bones drawn when both ends have a score of at least 0.3
+void drawSkeleton(std::vector<std::uint8_t>& pixels, int width, int height, const std::vector<float>& joints) {
+    constexpr int bones[][2] = {
+        {5, 6}, {5, 7}, {7, 9}, {6, 8}, {8, 10}, {5, 11}, {6, 12}, {11, 12},
+        {11, 13}, {13, 15}, {12, 14}, {14, 16}, {0, 5}, {0, 6}};
+    const auto visible = [&joints](int joint) { return joints[joint * 3 + 2] >= 0.3f; };
+    for (const auto& bone : bones) {
+        if (!visible(bone[0]) || !visible(bone[1])) continue;
+        drawLine(pixels, width, height,
+            imageCoordinate(joints[bone[0] * 3], width), imageCoordinate(joints[bone[0] * 3 + 1], height),
+            imageCoordinate(joints[bone[1] * 3], width), imageCoordinate(joints[bone[1] * 3 + 1], height),
+            255, 255, 0, 3);
+    }
+    for (int joint = 0; joint < 17; ++joint) {
+        if (!visible(joint)) continue;
+        drawCircle(pixels, width, height, imageCoordinate(joints[joint * 3], width),
+            imageCoordinate(joints[joint * 3 + 1], height), 4, 0, 0, 255);
+    }
+}
+
 void convertPlanarRgbToBgra(
         const std::uint8_t* planar,
         int width,
@@ -312,7 +332,8 @@ int main(int argc, char *argv[]) {
     // environment: SAI_RECORD_DIR, SAI_RUN_SECONDS, SAI_IR_PROJECTOR (0..1), SAI_HAND_NO_DEPTH,
     //              SAI_HAND_REPLAY (color.raw), SAI_HAND_LOG (jsonl), SAI_HAND_TRACKING_DEBUG,
     //              SAI_TRACKING (hands|skeleton|both|none, default both): which trackers run at the start,
-    //              SAI_TRACKING_TOGGLE_S (n): switch between hands and skeleton every n seconds
+    //              SAI_TRACKING_TOGGLE_S (n): switch between hands and skeleton every n seconds,
+    //              SAI_SKELETON_MODEL (MoveNet blob): enables skeleton tracking, SAI_SKELETON_LOG (jsonl)
     ConfigurationWrapper config;
     config.lowLatency = true;
     config.useColor = true;
@@ -323,6 +344,10 @@ int main(int argc, char *argv[]) {
     }
     if (const char* ir = std::getenv("SAI_IR_PROJECTOR")) config.handTrackingIrProjectorIntensity = static_cast<float>(std::atof(ir));
     if (std::getenv("SAI_HAND_NO_DEPTH")) config.handTrackingUseDepth = false;
+    if (const char* skeletonModel = std::getenv("SAI_SKELETON_MODEL")) {
+        config.enableSkeletonTracking = true;
+        config.skeletonTrackingModelPath = skeletonModel;
+    }
     const bool replaying = std::getenv("SAI_HAND_REPLAY") != nullptr;
     // Diagnostics: toggle SAI components to see how they affect the hand tracking networks
     if (const char* v = std::getenv("SAI_USE_COLOR")) config.useColor = std::atoi(v) != 0;
@@ -407,6 +432,11 @@ int main(int argc, char *argv[]) {
     const int handStride = sai_hand_tracking_float_stride();
     std::vector<float> handBuffer(static_cast<std::size_t>(handStride) * 2);
     std::vector<PreviewHand> latestHands;
+    int64_t lastSkeletonSequence = -1;
+    std::vector<float> skeletonBuffer(static_cast<std::size_t>(sai_skeleton_tracking_float_stride()));
+    std::vector<float> latestSkeleton;  // 17 x (x, y, score) when a person is found
+    int skeletonFrames = 0;
+    auto nextSkeletonStatus = std::chrono::steady_clock::now();
     double latestHandLatency = 0.0;
     std::vector<std::uint8_t> previewPixels;
 #ifdef _WIN32
@@ -508,6 +538,28 @@ int main(int argc, char *argv[]) {
             if (replaying && sai_depthai_session_hand_replay_finished(session)) break;
         }
 
+        if (config.enableSkeletonTracking) {
+            int64_t skeletonSequence = -1;
+            double skeletonTimestamp = 0.0;
+            double skeletonLatency = 0.0;
+            if (sai_depthai_session_get_skeleton_frame(session, lastSkeletonSequence, &skeletonSequence,
+                    &skeletonTimestamp, &skeletonLatency, skeletonBuffer.data(),
+                    static_cast<int>(skeletonBuffer.size())) > 0) {
+                lastSkeletonSequence = skeletonSequence;
+                ++skeletonFrames;
+                if (skeletonBuffer[0] > 0.5f) latestSkeleton.assign(skeletonBuffer.begin() + 6, skeletonBuffer.end());
+                else latestSkeleton.clear();
+            }
+            if (std::chrono::steady_clock::now() >= nextSkeletonStatus) {
+                bool stalled = false;
+                sai_depthai_session_get_skeleton_status(session, &stalled);
+                std::cout << "skeleton: person " << (latestSkeleton.empty() ? 0 : 1) << ", " << skeletonFrames
+                    << " results/s" << (stalled ? " STALLED" : "") << std::endl;
+                skeletonFrames = 0;
+                nextSkeletonStatus = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            }
+        }
+
 #ifdef _WIN32
         if (hasColorFrame && !replaying) {
             if (!previewCreated) {
@@ -520,6 +572,7 @@ int main(int argc, char *argv[]) {
                 for (const PreviewHand& hand : latestHands) {
                     drawHand(previewPixels, colorWidth, colorHeight, hand);
                 }
+                if (!latestSkeleton.empty()) drawSkeleton(previewPixels, colorWidth, colorHeight, latestSkeleton);
                 std::ostringstream title;
                 title << "SpectacularAI native hand tracking - frame=" << colorSequence
                     << " hands=" << latestHands.size() << " latency=" << static_cast<int>(latestHandLatency) << "ms";
