@@ -88,6 +88,22 @@ int main() {
     CHECK(std::fabs(next.rotation) < 0.1f);
     CHECK(next.rectSize > 50.0f);
 
+    // --- Pacing: idle search is slow, tracking (and the check for a second hand while one is tracked) is not ---
+    CHECK(minCycleMs(false, false, 0, 200) == 200.0);  // no hand: search at most every 200 ms
+    CHECK(minCycleMs(false, false, 3, 200) == 500.0);  // hot: search slower
+    CHECK(minCycleMs(true, true, 0, 200) == 0.0);      // tracking from the previous landmarks
+    CHECK(minCycleMs(false, true, 0, 200) == 0.0);     // second-hand check while a hand is tracked: tracking pace
+    CHECK(minCycleMs(false, true, 2, 200) == 66.0);    // ... and the tracking limit when hot
+    CHECK(minCycleMs(true, true, 3, 200) == 150.0);
+
+    // --- Handedness average: start again only when the hands change, not on every second-hand check ---
+    CHECK(!restartHandednessAverage(1, 1, false));  // second-hand check found nothing: same tracked hand
+    CHECK(!restartHandednessAverage(2, 2, false));
+    CHECK(restartHandednessAverage(0, 1, true));    // a hand was found
+    CHECK(restartHandednessAverage(1, 2, false));   // a second hand was added
+    CHECK(restartHandednessAverage(2, 1, false));   // a hand was lost
+    CHECK(restartHandednessAverage(1, 1, true));    // the tracked hand was replaced by a new detection
+
     std::cout << "Hand tracking unit tests passed" << std::endl;
     return 0;
 }

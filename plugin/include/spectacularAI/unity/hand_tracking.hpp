@@ -77,6 +77,19 @@ void palmToRoi(HandRegion& region, float cropSize, float cropX = 0.0f, float cro
 HandRegion roiFromLandmarks(const HandRegion& hand);
 
 /**
+ * Minimum time between two hand tracking cycles in ms. Only a search while no hand is tracked is slowed down (to keep
+ * the camera cool); a palm detection run to look for a second hand while one is tracked (handTracked) keeps the
+ * tracking pace, otherwise the tracked hand skips frames. throttleLevel 0..3 slows down both when the camera is hot.
+ */
+double minCycleMs(bool usePreviousLandmarks, bool handTracked, int throttleLevel, int searchIntervalMs);
+
+/**
+ * Whether the running average of the handedness must start again: when the number of hands changed or the first hand
+ * is a new palm detection instead of the hand tracked so far. Not on a second-hand check that found nothing.
+ */
+bool restartHandednessAverage(int handsBefore, int handsNow, bool firstHandIsNewDetection);
+
+/**
  * Resize the camera image (planar RGB, 3 planes) letterboxed into a planar BGR input for the palm model.
  * With cropSize > 0 only the square region of that side with its top left corner at (cropX, cropY) in square-image
  * pixels (the letterboxed square, so the image starts at the padding offset) is used: a hand fills more of the

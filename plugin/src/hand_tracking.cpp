@@ -465,4 +465,16 @@ HandPlacement placeHand(
     return result;
 }
 
+double minCycleMs(bool usePreviousLandmarks, bool handTracked, int throttleLevel, int searchIntervalMs) {
+    static const double kTrackingCycleMs[4] = {0.0, 0.0, 66.0, 150.0};
+    static const double kSearchCycleMs[4] = {0.0, 200.0, 300.0, 500.0};
+    const int level = std::max(0, std::min(3, throttleLevel));
+    if (usePreviousLandmarks || handTracked) return kTrackingCycleMs[level];
+    return std::max(static_cast<double>(searchIntervalMs), kSearchCycleMs[level]);
+}
+
+bool restartHandednessAverage(int handsBefore, int handsNow, bool firstHandIsNewDetection) {
+    return handsBefore != handsNow || firstHandIsNewDetection;
+}
+
 }

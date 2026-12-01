@@ -520,7 +520,8 @@ std::shared_ptr<HandFrame> HandTracker::Impl::process(
 
     int handCount = static_cast<int>(hands.size());
     if (settings.handednessAverage) {
-        if (!usedPreviousLandmarks || handsInPreviousFrame != handCount) {
+        // not on every second-hand check: that would make the left/right label of the tracked hand flicker
+        if (restartHandednessAverage(handsInPreviousFrame, handCount, handCount > 0 && hands[0].pdScore > 0.0f)) {
             for (int i = 0; i < 2; ++i) {
                 handednessTotal[i] = 0.0f;
                 handednessCount[i] = 0;
@@ -725,16 +726,15 @@ void HandTracker::run() {
             level = _status.throttleLevel;
         }
 
-        // Pacing. While no hand is tracked only search at a modest rate, when hot also limit the tracking rate.
-        static const double kTrackingCycleMs[4] = {0.0, 0.0, 66.0, 150.0};
-        static const double kSearchCycleMs[4] = {0.0, 200.0, 300.0, 500.0};
-        double minCycleMs = impl.usePreviousLandmarks ? kTrackingCycleMs[level]
-            : std::max(static_cast<double>(impl.settings.searchIntervalMs), kSearchCycleMs[level]);
-        if (impl.consecutiveTimeouts >= impl.settings.stallTimeouts) minCycleMs = std::max(minCycleMs, 500.0); // do not hammer a stalled device
-        if (!replay && minCycleMs > 0.0) {
+        // Pacing. While no hand is tracked only search at a modest rate, when hot also limit the tracking rate. The
+        // check for a second hand while one is tracked keeps the tracking pace (see minCycleMs).
+        double cycleMs = minCycleMs(impl.usePreviousLandmarks, impl.handsInPreviousFrame > 0, level,
+            impl.settings.searchIntervalMs);
+        if (impl.consecutiveTimeouts >= impl.settings.stallTimeouts) cycleMs = std::max(cycleMs, 500.0); // do not hammer a stalled device
+        if (!replay && cycleMs > 0.0) {
             const double since = millisecondsSince(impl.lastCycleStart);
-            if (since < minCycleMs) {
-                std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(std::min(minCycleMs - since, 10.0)));
+            if (since < cycleMs) {
+                std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(std::min(cycleMs - since, 10.0)));
                 continue;
             }
         }
