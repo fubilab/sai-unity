@@ -7,6 +7,7 @@
 // and decodes the results, so that the Unity main thread never blocks on the device.
 
 #include "hand_tracking.hpp"
+#include "frame_dispatcher.hpp"
 
 #include <array>
 #include <atomic>
@@ -66,11 +67,8 @@ struct Settings {
     int singleHandTolerance = 10;
     bool handednessAverage = true;
 
-    // Offline testing: feed frames recorded by the example (color.raw) instead of the camera
-    std::string replayPath;
-    bool replayRealtime = false;
-    // Restart the replay from the beginning at the end of the file (stress tests)
-    bool replayLoop = false;
+    // Pace the work (search interval, heat). Off in offline replay, where every frame is processed.
+    bool pacing = true;
     // Optional JSON lines log with every result
     std::string logPath;
 
@@ -87,8 +85,6 @@ struct Settings {
     // candidate shows up at about the same place with a similar palm score: a spot of the scene (a poster, a hand-like
     // shadow) scores above the palm threshold again and again and would cost a landmark run each time. 0 = off.
     int rejectionMemoryMs = 3000;
-    // Above this chip temperature (Celsius) the work is reduced in steps, see HandTrackerStatus
-    float throttleStartC = 88.0f;
     // A network answer later than this counts as a timeout, and this many timeouts in a row as a stall. The device
     // firmware sometimes stops running the palm network for good (see README); the sooner it is reported, the sooner
     // the session can be restarted. Normal answers on the ARML: palm <= 117 ms, landmarks <= 142 ms (82 000 runs).
@@ -97,7 +93,6 @@ struct Settings {
 };
 
 struct Endpoints {
-    std::shared_ptr<dai::DataOutputQueue> color;      // planar RGB preview frames
     std::shared_ptr<dai::DataOutputQueue> depth;      // optional: stereo depth aligned to the color camera (mm)
     std::shared_ptr<dai::DataInputQueue> palmInput;
     std::shared_ptr<dai::DataOutputQueue> palmOutput;
@@ -107,8 +102,8 @@ struct Endpoints {
     std::shared_ptr<dai::DataOutputQueue> palmPassthrough;
     // Optional, diagnostics (SAI_HAND_PALM_ECHO): copies of the palm inputs as they leave the XLinkIn node on the device
     std::shared_ptr<dai::DataOutputQueue> palmEcho;
-    // Optional: chip temperature in Celsius
-    std::function<float()> chipTemperature;
+    // Optional: work reduction level because the chip is hot (0 = none .. 3), see FrameDispatcher
+    std::function<int()> throttleLevel;
     // Optional, diagnostics: one line with the device CPU and memory use, logged when a network stops answering
     std::function<std::string()> deviceStats;
 };
@@ -121,15 +116,14 @@ struct HandTrackerStatus {
     bool stalled = false;
 };
 
-class HandTracker {
+/** Gets the colour frames from the FrameDispatcher (planar RGB preview frames) */
+class HandTracker : public saiTracking::FrameConsumer {
 public:
-    /** onColorFrame is called from the worker thread for every color frame the worker receives */
     HandTracker(
         const Settings& settings,
         const Endpoints& endpoints,
-        const Intrinsics& intrinsics,
-        std::function<void(std::shared_ptr<dai::ImgFrame>)> onColorFrame);
-    ~HandTracker();
+        const Intrinsics& intrinsics);
+    ~HandTracker() override;
 
     HandTracker(const HandTracker&) = delete;
     HandTracker& operator=(const HandTracker&) = delete;
@@ -137,7 +131,9 @@ public:
     std::shared_ptr<const HandFrame> getLatest() const;
     HandTrackerStatus getStatus() const;
     const Intrinsics& getIntrinsics() const { return _intrinsics; }
-    bool isReplayFinished() const { return _replayFinished.load(); }
+
+    void offerFrame(const std::shared_ptr<dai::ImgFrame>& frame, bool waitUntilProcessed) override;
+    void restartTracking() override { _restartRequested = true; }
 
 private:
     struct Impl;
@@ -149,7 +145,8 @@ private:
     std::shared_ptr<const HandFrame> _latest;
     HandTrackerStatus _status;
     std::atomic<bool> _stop{false};
-    std::atomic<bool> _replayFinished{false};
+    std::atomic<bool> _restartRequested{false};
+    saiTracking::FrameSlot _frames;
     std::thread _thread;
 };
 

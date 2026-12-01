@@ -32,48 +32,6 @@ float median(std::vector<float>& values) {
     return values[middle];
 }
 
-// Frames recorded by the example (SAI_RECORD_DIR), see examples/main_depthai.cpp
-class ReplayReader {
-public:
-    bool open(const std::string& path) {
-        _file.close();
-        _file.clear();
-        _file.open(path, std::ios::binary);
-        return _file.is_open();
-    }
-
-    // Returns false at the end of the file
-    bool next(std::shared_ptr<dai::ImgFrame>& frame, double& recordedHostTime) {
-        Header header;
-        if (!_file.read(reinterpret_cast<char*>(&header), sizeof(header))) return false;
-        if (header.dataSize <= 0 || header.dataSize > 64 * 1024 * 1024) return false;
-        std::vector<std::uint8_t> data(static_cast<std::size_t>(header.dataSize));
-        if (!_file.read(reinterpret_cast<char*>(data.data()), header.dataSize)) return false;
-
-        frame = std::make_shared<dai::ImgFrame>();
-        frame->setType(dai::ImgFrame::Type::RGB888p);
-        frame->setSize(static_cast<unsigned int>(header.width), static_cast<unsigned int>(header.height));
-        frame->setData(std::move(data));
-        frame->setSequenceNum(header.sequence);
-        frame->setTimestampDevice(std::chrono::time_point<Clock, Clock::duration>(
-            std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(header.deviceTimestamp))));
-        recordedHostTime = header.hostTime;
-        return true;
-    }
-
-private:
-    struct Header {
-        int64_t sequence;
-        double deviceTimestamp;
-        double hostTime;
-        int32_t width;
-        int32_t height;
-        int32_t dataSize;
-        int32_t reserved;
-    };
-    std::ifstream _file;
-};
-
 double deviceSeconds(const std::shared_ptr<dai::ImgFrame>& frame) {
     return std::chrono::duration<double>(frame->getTimestampDevice().time_since_epoch()).count();
 }
@@ -118,7 +76,6 @@ struct HandTracker::Impl {
     std::vector<std::uint8_t> landmarkInputBuffer;
     int64_t lastSequence = -1;
     bool warnedFrameType = false;
-    std::function<void(std::shared_ptr<dai::ImgFrame>)> onColorFrame;
     int consecutiveTimeouts = 0;
     int searchCropCounter = 0;
     // Diagnostics of the palm input path (SAI_HAND_PALM_ECHO): inputs sent by the host and copies seen leaving the
@@ -152,7 +109,6 @@ struct HandTracker::Impl {
     };
     std::vector<RejectedCandidate> rejectedCandidates;
     Clock::time_point lastCycleStart = Clock::now() - std::chrono::seconds(10);
-    Clock::time_point lastTemperaturePoll = Clock::now() - std::chrono::seconds(10);
     bool debug = false;
     bool palmAsNNData = false;
     Clock::time_point statsStart = Clock::now();
@@ -642,8 +598,7 @@ void HandTracker::Impl::writeLog(const HandFrame& result, double palmMs, double 
 HandTracker::HandTracker(
         const Settings& settings,
         const Endpoints& endpoints,
-        const Intrinsics& intrinsics,
-        std::function<void(std::shared_ptr<dai::ImgFrame>)> onColorFrame) :
+        const Intrinsics& intrinsics) :
         _intrinsics(intrinsics),
         _impl(new Impl(settings, endpoints, intrinsics)) {
     if (!settings.logPath.empty()) {
@@ -651,7 +606,6 @@ HandTracker::HandTracker(
         _impl->log.open(settings.logPath, std::ios::app);
         _impl->logEvent("session_start", 0, "");
     }
-    _impl->onColorFrame = std::move(onColorFrame);
     _impl->debug = std::getenv("SAI_HAND_TRACKING_DEBUG") != nullptr;
     if (const char* interval = std::getenv("SAI_HAND_DEVICE_STATS")) _impl->deviceStatsIntervalS = std::atof(interval);
     _impl->palmAsNNData = std::getenv("SAI_HAND_PALM_NNDATA") != nullptr;
@@ -663,7 +617,7 @@ HandTracker::HandTracker(
         } catch (...) {
             std::cerr << "[sai-hand] tracker thread stopped: unknown exception" << std::endl;
         }
-        _replayFinished = true;
+        _frames.close();
     });
 }
 
@@ -682,16 +636,12 @@ HandTrackerStatus HandTracker::getStatus() const {
     return _status;
 }
 
+void HandTracker::offerFrame(const std::shared_ptr<dai::ImgFrame>& frame, bool waitUntilProcessed) {
+    _frames.offer(frame, waitUntilProcessed);
+}
+
 void HandTracker::run() {
     Impl& impl = *_impl;
-    const bool replay = !impl.settings.replayPath.empty();
-    ReplayReader reader;
-    if (replay && !reader.open(impl.settings.replayPath)) {
-        std::cerr << "[sai-hand] cannot open replay file " << impl.settings.replayPath << std::endl;
-        return;
-    }
-    const auto replayStart = Clock::now();
-    double firstRecordedTime = -1.0;
 
     while (!_stop) {
         // Diagnostics: the device CPU and memory use over time, to see whether something builds up before a stall
@@ -702,28 +652,19 @@ void HandTracker::run() {
                 << " sent " << impl.palmSent << " | " << stats << std::endl;
             impl.logEvent("device_stats", 0, stats);
         }
-        // Heat: poll the chip temperature and reduce the work when it is high
-        if (impl.endpoints.chipTemperature && millisecondsSince(impl.lastTemperaturePoll) > 1000.0) {
-            impl.lastTemperaturePoll = Clock::now();
-            try {
-                const float temperature = impl.endpoints.chipTemperature();
-                std::lock_guard<std::mutex> lock(_mutex);
-                _status.chipTemperature = temperature;
-                const float over = temperature - impl.settings.throttleStartC;
-                const int level = temperature <= 0.0f || over < 0.0f ? 0 : (over < 6.0f ? 1 : (over < 10.0f ? 2 : 3));
-                if (level != _status.throttleLevel) {
-                    std::cerr << "[sai-hand] chip temperature " << temperature << " C, work reduction level "
-                        << level << std::endl;
-                }
-                _status.throttleLevel = level;
-            } catch (const std::exception&) {
-            }
+        // A looping replay started again: forget the tracking state so that the clip starts from the same state
+        if (_restartRequested.exchange(false)) {
+            impl.usePreviousLandmarks = false;
+            impl.handsFromLandmarks.clear();
+            impl.handsInPreviousFrame = 0;
+            impl.lastSequence = -1;
         }
-        int level;
+        // Heat: the dispatcher watches the chip temperature, the work is reduced when it is high
+        const int level = impl.endpoints.throttleLevel ? impl.endpoints.throttleLevel() : 0;
         {
             std::lock_guard<std::mutex> lock(_mutex);
+            _status.throttleLevel = level;
             _status.stalled = impl.consecutiveTimeouts >= impl.settings.stallTimeouts;
-            level = _status.throttleLevel;
         }
 
         // Pacing. While no hand is tracked only search at a modest rate, when hot also limit the tracking rate. The
@@ -731,7 +672,7 @@ void HandTracker::run() {
         double cycleMs = minCycleMs(impl.usePreviousLandmarks, impl.handsInPreviousFrame > 0, level,
             impl.settings.searchIntervalMs);
         if (impl.consecutiveTimeouts >= impl.settings.stallTimeouts) cycleMs = std::max(cycleMs, 500.0); // do not hammer a stalled device
-        if (!replay && cycleMs > 0.0) {
+        if (impl.settings.pacing && cycleMs > 0.0) {
             const double since = millisecondsSince(impl.lastCycleStart);
             if (since < cycleMs) {
                 std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(std::min(cycleMs - since, 10.0)));
@@ -739,47 +680,22 @@ void HandTracker::run() {
             }
         }
 
-        std::shared_ptr<dai::ImgFrame> frame;
-        Clock::time_point captureTime = Clock::now();
-        if (replay) {
-            double recordedTime = 0.0;
-            if (!reader.next(frame, recordedTime)) {
-                if (!impl.settings.replayLoop || !reader.open(impl.settings.replayPath)) break;
-                // new loop: reset tracking so that the clip starts from the same state
-                impl.usePreviousLandmarks = false;
-                impl.handsFromLandmarks.clear();
-                impl.handsInPreviousFrame = 0;
-                impl.lastSequence = -1;
-                firstRecordedTime = -1.0;
-                continue;
-            }
-            if (firstRecordedTime < 0.0) firstRecordedTime = recordedTime;
-            if (impl.settings.replayRealtime) {
-                const double due = recordedTime - firstRecordedTime;
-                const double elapsed = std::chrono::duration<double>(Clock::now() - replayStart).count();
-                if (elapsed > due + 0.034) continue; // behind: drop the frame like the live camera would
-                if (due > elapsed) std::this_thread::sleep_for(std::chrono::duration<double>(due - elapsed));
-            }
-            captureTime = Clock::now();
-        } else {
-            bool timedOut = false;
-            frame = impl.endpoints.color->get<dai::ImgFrame>(std::chrono::milliseconds(100), timedOut);
-            if (timedOut || !frame) continue;
-            while (auto newer = impl.endpoints.color->tryGet<dai::ImgFrame>()) frame = newer;
-            captureTime = frame->getTimestamp();
-        }
+        const std::shared_ptr<dai::ImgFrame> frame = _frames.take(100);
+        if (!frame) continue;
+        struct Done {
+            saiTracking::FrameSlot& slot;
+            ~Done() { slot.done(); }
+        } done{_frames};
         if (frame->getSequenceNum() == impl.lastSequence) continue;
         impl.lastSequence = frame->getSequenceNum();
         impl.lastCycleStart = Clock::now();
-        if (impl.onColorFrame) impl.onColorFrame(frame);
 
-        std::shared_ptr<HandFrame> result = impl.process(frame, captureTime);
+        std::shared_ptr<HandFrame> result = impl.process(frame, frame->getTimestamp());
         if (result) {
             std::lock_guard<std::mutex> lock(_mutex);
             _latest = result;
         }
     }
-    if (replay) _replayFinished = true;
 }
 
 }

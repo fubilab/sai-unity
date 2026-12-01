@@ -20,6 +20,7 @@ set(PLUGIN_SRC
   src/mapping.cpp
   src/hand_tracking.cpp
   src/hand_tracker.cpp
+  src/frame_dispatcher.cpp
   src/skeleton_tracking.cpp
 )
 

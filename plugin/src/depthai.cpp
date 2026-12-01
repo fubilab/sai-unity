@@ -303,7 +303,6 @@ PipelineWrapper* sai_depthai_pipeline_build(
                 }
             }
             handTracking.enabled = true;
-            handTracking.endpoints.color = colorOutput;
             handTracking.endpoints.palmInput = device->getInputQueue("sai_hand_palm_input", 4, false);
             handTracking.endpoints.palmOutput = device->getOutputQueue("sai_hand_palm", 4, false);
             handTracking.endpoints.landmarkInput = device->getInputQueue("sai_hand_landmark_input", 4, false);
@@ -336,7 +335,7 @@ PipelineWrapper* sai_depthai_pipeline_build(
             handTracking.intrinsics = readColorIntrinsics(*device, previewWidth, previewHeight);
             {
                 std::shared_ptr<dai::Device> deviceForTemperature = device;
-                handTracking.endpoints.chipTemperature = [deviceForTemperature]() {
+                handTracking.chipTemperature = [deviceForTemperature]() {
                     return deviceForTemperature->getChipTemperature().average;
                 };
             }
@@ -350,14 +349,15 @@ PipelineWrapper* sai_depthai_pipeline_build(
                 // percent, for experiments: a lower threshold gives more candidates
                 handTracking.settings.palmScoreThreshold = std::max(0.05f, std::min(0.95f, static_cast<float>(std::atoi(threshold)) / 100.0f));
             }
-            handTracking.settings.throttleStartC = static_cast<float>(
-                envInt("SAI_HAND_THROTTLE_START_C", static_cast<int>(handTracking.settings.throttleStartC)));
+            handTracking.frames.throttleStartC = static_cast<float>(
+                envInt("SAI_HAND_THROTTLE_START_C", static_cast<int>(handTracking.frames.throttleStartC)));
             handTracking.settings.maxHands = std::max(1, std::min(2, configuration->handTrackingMaxHands));
             handTracking.settings.solo = handTracking.settings.maxHands == 1;
             // Testing and diagnostics, see README
-            handTracking.settings.replayPath = envString("SAI_HAND_REPLAY");
-            handTracking.settings.replayRealtime = envEnabled("SAI_HAND_REPLAY_REALTIME");
-            handTracking.settings.replayLoop = envEnabled("SAI_HAND_REPLAY_LOOP");
+            handTracking.frames.replayPath = envString("SAI_HAND_REPLAY");
+            handTracking.frames.replayRealtime = envEnabled("SAI_HAND_REPLAY_REALTIME");
+            handTracking.frames.replayLoop = envEnabled("SAI_HAND_REPLAY_LOOP");
+            handTracking.settings.pacing = handTracking.frames.replayPath.empty();
             handTracking.settings.logPath = envString("SAI_HAND_LOG");
             if (envEnabled("SAI_HAND_TRACKING_DEBUG")) {
                 std::clog << "[sai-hand] color intrinsics fx=" << handTracking.intrinsics.fx
@@ -412,17 +412,21 @@ SessionWrapper* sai_depthai_pipeline_start_session(PipelineWrapper* pipelineHand
         }
 
         std::unique_ptr<saiHandTracking::HandTracker> handTracker;
+        std::unique_ptr<saiTracking::FrameDispatcher> frameDispatcher;
         const HandTrackingSetup& handTracking = pipelineHandle->getHandTracking();
         std::shared_ptr<ColorFrameQueue> colorFrames = pipelineHandle->getColorFrames();
         if (handTracking.enabled) {
-            handTracker.reset(new saiHandTracking::HandTracker(
-                handTracking.settings,
-                handTracking.endpoints,
-                handTracking.intrinsics,
-                [colorFrames](std::shared_ptr<dai::ImgFrame> frame) { colorFrames->push(frame); }));
+            frameDispatcher.reset(new saiTracking::FrameDispatcher(
+                handTracking.frames, pipelineHandle->getColorOutput(), handTracking.chipTemperature, colorFrames));
+            const saiTracking::FrameDispatcher* frames = frameDispatcher.get();
+            saiHandTracking::Endpoints endpoints = handTracking.endpoints;
+            endpoints.throttleLevel = [frames]() { return frames->throttleLevel(); };
+            handTracker.reset(new saiHandTracking::HandTracker(handTracking.settings, endpoints, handTracking.intrinsics));
+            frameDispatcher->addConsumer(handTracker.get());
         }
-        return new SessionWrapper(
-            std::move(session), colorFrames, pipelineHandle->getColorOutput(), std::move(handTracker));
+        // the session starts the dispatcher once it owns the trackers
+        return new SessionWrapper(std::move(session), colorFrames, pipelineHandle->getColorOutput(),
+            std::move(handTracker), std::move(frameDispatcher));
     } catch(const std::exception &e) {
         copyError(errorMsg, e.what());
     } catch (...) {
@@ -478,8 +482,8 @@ VioOutputWrapper* sai_depthai_session_wait_for_output(SessionWrapper* sessionHan
 
 ColorFrameWrapper* sai_depthai_session_get_color_frame(const SessionWrapper* sessionHandle) {
     assert(sessionHandle);
-    // With hand tracking the worker thread reads the color queue. Otherwise read it here.
-    if (!sessionHandle->getHandTracker()) {
+    // With a tracker the frame dispatcher reads the color queue. Otherwise read it here.
+    if (!sessionHandle->getFrameDispatcher()) {
         if (const auto colorOutput = sessionHandle->getColorOutput()) {
             std::shared_ptr<dai::ImgFrame> frame;
             while (auto nextFrame = colorOutput->tryGet<dai::ImgFrame>()) {
@@ -601,16 +605,17 @@ bool sai_depthai_session_get_hand_status(
     const saiHandTracking::HandTracker* tracker = sessionHandle->getHandTracker();
     if (tracker == nullptr) return false;
     const saiHandTracking::HandTrackerStatus status = tracker->getStatus();
-    if (chipTemperature) *chipTemperature = status.chipTemperature;
-    if (throttleLevel) *throttleLevel = status.throttleLevel;
+    const saiTracking::FrameDispatcher* frames = sessionHandle->getFrameDispatcher();
+    if (chipTemperature) *chipTemperature = frames ? frames->chipTemperature() : 0.0f;
+    if (throttleLevel) *throttleLevel = frames ? frames->throttleLevel() : 0;
     if (stalled) *stalled = status.stalled;
     return true;
 }
 
 bool sai_depthai_session_hand_replay_finished(const SessionWrapper* sessionHandle) {
     assert(sessionHandle);
-    const saiHandTracking::HandTracker* tracker = sessionHandle->getHandTracker();
-    return tracker != nullptr && tracker->isReplayFinished();
+    const saiTracking::FrameDispatcher* frames = sessionHandle->getFrameDispatcher();
+    return frames != nullptr && frames->replayFinished();
 }
 
 void sai_depthai_session_add_trigger(

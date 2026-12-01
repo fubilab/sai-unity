@@ -53,28 +53,14 @@ struct ConfigurationWrapper {
     int handTrackingColorFps=0;
 };
 
-/** Latest color frame, filled by the hand tracking thread (or polled from the device when it is not running) */
-struct ColorFrameQueue {
-    void push(const std::shared_ptr<dai::ImgFrame>& frame) {
-        std::lock_guard<std::mutex> lock(_mutex);
-        _latest = frame;
-    }
-
-    std::shared_ptr<dai::ImgFrame> getLatest() const {
-        std::lock_guard<std::mutex> lock(_mutex);
-        return _latest;
-    }
-
-private:
-    mutable std::mutex _mutex;
-    std::shared_ptr<dai::ImgFrame> _latest;
-};
-
 struct HandTrackingSetup {
     bool enabled = false;
     saiHandTracking::Endpoints endpoints;
     saiHandTracking::Settings settings;
     saiHandTracking::Intrinsics intrinsics;
+    // Colour frames for the trackers (and Unity) and the chip temperature, see FrameDispatcher
+    saiTracking::FrameDispatcher::Settings frames;
+    std::function<float()> chipTemperature;
 };
 
 struct PipelineWrapper {
@@ -108,20 +94,26 @@ struct SessionWrapper {
         std::unique_ptr<spectacularAI::daiPlugin::Session> handle,
         std::shared_ptr<ColorFrameQueue> colorFrames,
         std::shared_ptr<dai::DataOutputQueue> colorOutput,
-        std::unique_ptr<saiHandTracking::HandTracker> handTracker) :
+        std::unique_ptr<saiHandTracking::HandTracker> handTracker,
+        std::unique_ptr<saiTracking::FrameDispatcher> frameDispatcher) :
         _handle(std::move(handle)), _colorFrames(colorFrames), _colorOutput(colorOutput),
-        _handTracker(std::move(handTracker)) {};
+        _handTracker(std::move(handTracker)), _frameDispatcher(std::move(frameDispatcher)) {
+        if (_frameDispatcher) _frameDispatcher->start();
+    };
     spectacularAI::daiPlugin::Session* getHandle() const { return _handle.get(); }
     const std::shared_ptr<ColorFrameQueue> getColorFrames() const { return _colorFrames; }
     const std::shared_ptr<dai::DataOutputQueue> getColorOutput() const { return _colorOutput; }
     saiHandTracking::HandTracker* getHandTracker() const { return _handTracker.get(); }
+    const saiTracking::FrameDispatcher* getFrameDispatcher() const { return _frameDispatcher.get(); }
 
 private:
     std::unique_ptr<spectacularAI::daiPlugin::Session> _handle;
     const std::shared_ptr<ColorFrameQueue> _colorFrames;
     const std::shared_ptr<dai::DataOutputQueue> _colorOutput;
-    // Stops (joins) the worker thread before the other members are destroyed
+    // Stop (join) the worker threads before the other members are destroyed. The dispatcher calls into the trackers,
+    // so it is declared after them and therefore destroyed (stopped) first.
     std::unique_ptr<saiHandTracking::HandTracker> _handTracker;
+    std::unique_ptr<saiTracking::FrameDispatcher> _frameDispatcher;
 };
 
 struct ColorFrameWrapper {
