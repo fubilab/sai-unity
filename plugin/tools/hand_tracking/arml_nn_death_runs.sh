@@ -22,7 +22,10 @@ for i in $(seq 1 "$runs"); do
   done
   wait
   lm=$(grep -c '"lm_ms":[1-9]' "$HT/results/$name/hands.jsonl" 2>/dev/null)
-  echo "$name died_at_s=${died:-none} results=$(grep -c '"seq"' "$HT/results/$name/hands.jsonl") landmark_runs=$lm" >> "$HT/results/$label.summary"
+  # which network stopped answering first (palm detection or the skeleton network, SAI_SKELETON_MODEL)
+  first=$(grep -m1 -oE "palm detection timed out|skeleton inference timed out" "$HT/results/$name/stderr.txt" 2>/dev/null | cut -d' ' -f1)
+  skeleton=$(grep '\[sai-skeleton\] wall' "$HT/results/$name/stderr.txt" 2>/dev/null | tail -1 | grep -oE "answered [0-9]+" | cut -d' ' -f2)
+  echo "$name died_at_s=${died:-none} first=${first:-none} results=$(grep -c '"seq"' "$HT/results/$name/hands.jsonl") landmark_runs=$lm skeleton_answered=${skeleton:-0}" >> "$HT/results/$label.summary"
   sleep 10
 done
 echo done >> "$HT/results/$label.summary"
