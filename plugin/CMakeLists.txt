@@ -60,6 +60,11 @@ add_executable(main_hand_tracking ${PLUGIN_SRC} examples/main_hand_tracking.cpp)
 target_link_libraries(main_hand_tracking PRIVATE ${PLUGIN_LIBS})
 target_include_directories(main_hand_tracking PRIVATE "include/spectacularAI/unity")
 
+# Frame hand-off between the dispatcher and the trackers
+add_executable(main_tracking_frames ${PLUGIN_SRC} examples/main_tracking_frames.cpp)
+target_link_libraries(main_tracking_frames PRIVATE ${PLUGIN_LIBS})
+target_include_directories(main_tracking_frames PRIVATE "include/spectacularAI/unity")
+
 # Native skeleton-tracking algorithm test
 add_executable(main_skeleton_tracking ${PLUGIN_SRC} examples/main_skeleton_tracking.cpp)
 target_link_libraries(main_skeleton_tracking PRIVATE ${PLUGIN_LIBS})

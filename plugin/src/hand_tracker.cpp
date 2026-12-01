@@ -638,6 +638,11 @@ HandTrackerStatus HandTracker::getStatus() const {
 
 void HandTracker::setOn(bool on) {
     if (!on && _on.load()) _restartRequested = true;
+    if (on && !_on.load()) {
+        // a result from before the switch-off (or finished after it) must not come back as new
+        std::lock_guard<std::mutex> lock(_mutex);
+        _latest.reset();
+    }
     _on = on;
 }
 
@@ -706,7 +711,8 @@ void HandTracker::run() {
         impl.lastCycleStart = Clock::now();
 
         std::shared_ptr<HandFrame> result = impl.process(frame, frame->getTimestamp());
-        if (result) {
+        // not when switched off (or off and on again) while this frame was processed
+        if (result && _on.load() && !_restartRequested.load()) {
             std::lock_guard<std::mutex> lock(_mutex);
             _latest = result;
         }

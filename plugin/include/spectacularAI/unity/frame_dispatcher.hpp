@@ -103,7 +103,15 @@ public:
     bool replayFinished() const { return _replayFinished.load(); }
     float chipTemperature() const { return _chipTemperature.load(); }
     /** 0 = full speed, 1..3 = the chip is hot, the trackers reduce their work */
-    int throttleLevel() const { return _throttleLevel.load(); }
+    int throttleLevel() const { return _throttleLevel->load(); }
+    /**
+     * The throttle level for the trackers. It shares the level with the dispatcher, so it stays valid when the
+     * dispatcher is destroyed before the trackers' threads stop (the session's shutdown order).
+     */
+    std::function<int()> throttleLevelReader() const {
+        std::shared_ptr<const std::atomic<int>> level = _throttleLevel;
+        return [level]() { return level->load(); };
+    }
 
 private:
     void run();
@@ -117,7 +125,7 @@ private:
     std::atomic<bool> _stop{false};
     std::atomic<bool> _replayFinished{false};
     std::atomic<float> _chipTemperature{0.0f};
-    std::atomic<int> _throttleLevel{0};
+    const std::shared_ptr<std::atomic<int>> _throttleLevel = std::make_shared<std::atomic<int>>(0);
     std::chrono::steady_clock::time_point _lastTemperaturePoll;
     std::thread _thread;
 };

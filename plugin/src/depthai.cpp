@@ -450,8 +450,8 @@ SessionWrapper* sai_depthai_pipeline_start_session(PipelineWrapper* pipelineHand
         if (tracking.any()) {
             frameDispatcher.reset(new saiTracking::FrameDispatcher(
                 tracking.frames, pipelineHandle->getColorOutput(), tracking.chipTemperature, colorFrames));
-            const saiTracking::FrameDispatcher* frames = frameDispatcher.get();
-            const auto throttleLevel = [frames]() { return frames->throttleLevel(); };
+            // not a pointer to the dispatcher: it is destroyed before the trackers' threads stop
+            const std::function<int()> throttleLevel = frameDispatcher->throttleLevelReader();
             if (tracking.hands.enabled) {
                 saiHandTracking::Endpoints endpoints = tracking.hands.endpoints;
                 endpoints.throttleLevel = throttleLevel;

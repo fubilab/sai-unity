@@ -131,10 +131,10 @@ void FrameDispatcher::pollTemperature() {
         const float temperature = _readChipTemperature();
         _chipTemperature = temperature;
         const int level = throttleLevelFor(temperature, _settings.throttleStartC);
-        if (level != _throttleLevel.load()) {
+        if (level != _throttleLevel->load()) {
             std::cerr << "[sai-hand] chip temperature " << temperature << " C, work reduction level " << level << std::endl;
         }
-        _throttleLevel = level;
+        _throttleLevel->store(level);
     } catch (const std::exception&) {
     }
 }

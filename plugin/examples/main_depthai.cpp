@@ -453,6 +453,10 @@ int main(int argc, char *argv[]) {
     const int toggleSeconds = std::getenv("SAI_TRACKING_TOGGLE_S") ? std::atoi(std::getenv("SAI_TRACKING_TOGGLE_S")) : 0;
     auto nextToggle = std::chrono::steady_clock::now() + std::chrono::seconds(toggleSeconds);
     bool toggledToHands = false;
+    // Switch check (with SAI_TRACKING_TOGGLE_S): the first result of a tracker after it is switched on must come from
+    // a frame after the switch, not be a result from before it was switched off
+    int64_t handSwitchSequence = -1, skeletonSwitchSequence = -1;
+    int switchChecks = 0, staleResults = 0;
 
     int runSeconds = replaying ? 3600 : 30;
     if (const char* runSecondsEnv = std::getenv("SAI_RUN_SECONDS")) runSeconds = std::max(1, std::atoi(runSecondsEnv));
@@ -532,6 +536,8 @@ int main(int argc, char *argv[]) {
         if (toggleSeconds > 0 && std::chrono::steady_clock::now() >= nextToggle) {
             toggledToHands = !toggledToHands;
             applyTrackingMode(toggledToHands ? "hands" : "skeleton");
+            if (toggledToHands) handSwitchSequence = std::max<int64_t>(0, lastColorSequence);
+            else skeletonSwitchSequence = std::max<int64_t>(0, lastColorSequence);
             nextToggle = std::chrono::steady_clock::now() + std::chrono::seconds(toggleSeconds);
         }
 
@@ -544,6 +550,15 @@ int main(int argc, char *argv[]) {
                 handBuffer.data(), static_cast<int>(handBuffer.size()));
             if (handCount >= 0) {
                 lastHandSequence = handSequence;
+                if (handSwitchSequence >= 0) {
+                    // more than half a second (15 frames) older than the switch: a result from before the switch
+                    const bool stale = handSequence + 15 < handSwitchSequence;
+                    ++switchChecks;
+                    staleResults += stale ? 1 : 0;
+                    std::cout << "[switch-check] hands: first result frame " << handSequence << ", switched on at frame "
+                        << handSwitchSequence << (stale ? " STALE" : " fresh") << std::endl;
+                    handSwitchSequence = -1;
+                }
                 latestHandLatency = handLatency;
                 ++handFrames;
                 latestHands.clear();
@@ -585,6 +600,14 @@ int main(int argc, char *argv[]) {
                     &skeletonTimestamp, &skeletonLatency, skeletonBuffer.data(),
                     static_cast<int>(skeletonBuffer.size())) > 0) {
                 lastSkeletonSequence = skeletonSequence;
+                if (skeletonSwitchSequence >= 0) {
+                    const bool stale = skeletonSequence + 15 < skeletonSwitchSequence;
+                    ++switchChecks;
+                    staleResults += stale ? 1 : 0;
+                    std::cout << "[switch-check] skeleton: first result frame " << skeletonSequence
+                        << ", switched on at frame " << skeletonSwitchSequence << (stale ? " STALE" : " fresh") << std::endl;
+                    skeletonSwitchSequence = -1;
+                }
                 ++skeletonFrames;
                 latestPersonFound = skeletonBuffer[0] > 0.5f;
                 latestTorsoScore = skeletonBuffer[1];
@@ -704,6 +727,7 @@ int main(int argc, char *argv[]) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
+    if (toggleSeconds > 0) std::cout << "[switch-check] stale first results: " << staleResults << " of " << switchChecks << std::endl;
     sai_depthai_session_release(session); // must release memory!
     sai_depthai_pipeline_release(pipeline); // must release memory!
 
